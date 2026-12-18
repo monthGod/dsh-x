@@ -247,6 +247,14 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         .with_devtools(cfg.devtools)
         // 桌面壳的「启动后注入」：<html data-platform="darwin"> + NEXT 的 window-controls 样式
         .with_initialization_script(crate::chrome::init_script())
+        // Electron <webview> 的替代：window.dshDesktop + 自定义元素
+        .with_initialization_script(include_str!("../assets/guest-bridge.js"))
+        // 自检：DSH_X_GUEST_SMOKE=1 时在真页面里跑一遍 <webview> 往返
+        .with_initialization_script(if std::env::var_os("DSH_X_GUEST_SMOKE").is_some() {
+            crate::guest::smoke_script()
+        } else {
+            ""
+        })
         // macOS 14+：视图不可见时挂起页面进程（省 CPU，也帮内存）
         .with_background_throttling(wry::BackgroundThrottlingPolicy::Suspend)
         // 外链交给系统浏览器，webview 内一律拒绝
@@ -270,6 +278,10 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         // 错误页的「重试」按钮走这里
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
+            // guest 桥（<webview> 模拟）的消息在这里分流，不要刷日志
+            if crate::guest::handle_ipc(&body) || crate::guest::handle_smoke_ipc(&body) {
+                return;
+            }
             eprintln!("[dsh-x] ipc: {body}");
             if body.contains("dshx:retry") {
                 let _ = p_ipc.send_event(UserEvent::Retry);
@@ -314,6 +326,9 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
     });
 
     let webview = builder.build(window)?;
+
+    // guest 宿主：拿到主 WKWebView 才能挂子视图
+    crate::guest::register_main(&webview);
 
     // `<input type="file">`：wry 没暴露 runOpenPanel，这里单独补上（见 filedialog.rs）
     #[cfg(target_os = "macos")]

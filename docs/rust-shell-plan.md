@@ -519,3 +519,201 @@ Failed to load plugins / web boot: 3 required entries did not activate
 `window.dshDesktop` 在官方代码里只用 5 处（`keyboard` / `shortcuts` / `textures` / `fileActions` / `deviceInfo`），只有 `keyboard` 会抛。它的契约是 `subscribe(input => …)`（`input.revision` 必须等于当前 settings revision）+ `closeWindow(revision)` + `recording(active)`。**伪造这份桥的代价远大于收益**：要自己把 DOM 键盘事件映射成它的输入模型，还要跟 settings revision 对齐，否则 ⌘K 这类快捷键全部失效。
 
 所以现在的做法是**先注入 CSS、后打属性**：选择器都挂在 `html[data-platform='darwin']` 上，属性没打之前完全空转；等 `document.readyState === 'complete'` 且 body 里已经有元素（即布局挂载、插件按 web 模式初始化完毕）再打，约 200ms，键盘仍走 DOM 事件路径。
+
+---
+
+## 13. Electron `<webview>` 的替代：guest 视图宿主（m02728–m02783）
+
+dsh-deepseek-chat 插件在 CHAT 标签里用 `<webview>` 内嵌 chat.deepseek.com（`plugins/dsh-deepseek-chat/src/web-surface.tsx:760`），`<webview>` 是 Electron 专有标签，WKWebView 没有。方案是**两层**：
+
+### 13.1 L1 注入层 `assets/guest-bridge.js`
+
+- 补 `window.dshDesktop.protocolVersion`（若不存在）与 `window.dshDesktop.openExternal`（`window.ipc.postMessage('dshx:open-external …')`）。
+- `patchCreateElement()` 改写 `document.createElement`，`tagName === 'webview'` 时返回 `<dshx-webview>` 自定义元素，保留 `localName` 与 `instanceof` 语义。
+- 元素代理 Electron `<webview>` 的 API：`src`/`name`/`partition`/`allowpopups`/`useragent` 属性映射；`loadURL`/`getURL`/`goBack`/`goForward`/`reload`/`canGoBack`/`canGoForward`/`stop`/`focus`/`executeJavaScript`/`addEventListener`/`removeEventListener`/`send` 方法。
+- 生命周期：`appendChild` 后 rAF 轮询 `getBoundingClientRect`，变化时 `post('attach'|'rect', …)`；脱离文档树发 `detach`。
+- 事件回灌：原生侧走 `window.__dshxGuestEvent({name,url,title,loading,canGoBack,canGoForward,lease})` → 元素派发同名 DOM 事件（`dom-ready`/`did-navigate`/`did-navigate-in-page`/`did-start-loading`/`did-stop-loading`/`page-title-updated`/`will-navigate`）。
+- `executeJavaScript` 走 `eval` 请求：`post({op:'eval', args:[lease, code], id})` → 原生包装成 IIFE 求值 → `window.__dshxGuestEval({id, ok, v, e})` 回灌 Promise。
+
+### 13.2 L2 原生宿主 `src/guest.rs`
+
+- 每个 guest 一个子 `WKWebView`，`addSubview` 到主 `WKWebView`，用 `to_view_rect` 把页面坐标（CGRect，左上原点，可能已翻转）换算成 AppKit 坐标。
+- `WKWebViewConfiguration` 用 `WKWebsiteDataStore::defaultDataStore(mtm)`（**持久 store**，登录态跨重启保留）。
+- 单一共享 `DshxHandler`（`WKScriptMessageHandler`），注册两个通道 `dshxGuest`/`dshxEval`；靠 `message.webView()` 的指针与 `Guest.view` 比对来认领租约，不用 per-guest ivars。
+- 注入 `assets/guest-page.js`（`AtDocumentStart`, mainFrameOnly）：监听 `DOMContentLoaded`/`load`/`pageshow`/`popstate`/`hashchange`，把 `document.title`、`location.href`、`document.readyState` 打包 `post` 回去。
+- 租约：`alloc_lease()` 生成 `dshx-lease-N`，partition 默认 `persist:dshx-chat`（指向共享 store）。
+
+### 13.3 objc2 0.6.5 的两个坑
+
+1. **没有 `declare_class!`**，只有 `define_class!`（`#[unsafe(super(NSObject))]` + `#[thread_kind = MainThreadOnly]` + `#[name = "…"]`）。
+2. **协议方法必须写在协议 `impl` 块里**：写在 `impl DshxHandler` 会让 objc2 的 debug 断言直接 panic（`define_class.rs:478: must implement required protocol method` → `fatal runtime error: failed to initiate panic` → abort trap 6）。正确写法：
+
+```rust
+unsafe impl WKScriptMessageHandler for DshxHandler {
+    #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+    fn did_receive(&self, _c: &WKUserContentController, msg: &WKScriptMessage) { … }
+}
+```
+
+3. 构造用 `let this = mtm.alloc::<Self>(); unsafe { objc2::msg_send_id![this, init] }`；`msg_send![super(this), init]` 编译不过（`Allocated<T>` 没有 `MsgSendSuper`）。
+
+### 13.4 自检（无需点击、无需截图）
+
+`DSH_X_GUEST_SMOKE=1` 时 `app.rs` 额外注入一段自检脚本：造 `<webview name="smoke-lease">` → 等挂载 → `loadURL('https://chat.deepseek.com/')` → 等真实 `dom-ready` → `executeJavaScript` 往返 → 结果 `window.ipc.postMessage('dshx:smoke …')` → `handle_smoke_ipc` 打印并以退出码表示成败。
+
+实测通过（`DSH_X_PORT=3199 DSH_X_GUEST_SMOKE=1 ./target/debug/dsh-x`）：
+
+```
+[smoke] ok {"events":["hook:did-start-loading:smoke-lease","hook:dom-ready:smoke-lease","dom-ready",
+"hook:did-navigate:smoke-lease","did-navigate","hook:page-title-updated:smoke-lease"],
+"value":{"bodyChars":110,"ready":"interactive","title":"DeepSeek - 探索未至之境",
+"url":"https://chat.deepseek.com/sign_in"},"getURL":"https://chat.deepseek.com/sign_in"}
+```
+
+即：造元素 → 原生建 WKWebView → 真实导航 → `dom-ready`/`did-navigate`/`page-title-updated` 回灌 → `executeJavaScript` 往返，全链路通。
+
+**自检脚本的坑**：`loadURL` 会乐观地先把内部 `url` 字段设成目标地址，若用 `el.getURL().indexOf(...)` 轮询会立刻"通过"（假成功）；必须等 `dom-ready` 事件（对应真实文档）才算到。
+
+---
+
+## 14. 打包与内置插件（本轮完成）
+
+### 14.1 `scripts/make-app.sh`
+
+一条命令出 `.app`：
+
+```
+./scripts/make-app.sh              # 编译 + 打包
+./scripts/make-app.sh --skip-build # 只重新打包
+./scripts/make-app.sh --no-embed   # 不带内置插件
+```
+
+产物结构：
+
+```
+dist/dsh-x.app/Contents/
+├── Info.plist                      dev.dshx.shell / DSH-X / LSMinimumSystemVersion 12.0
+├── MacOS/dsh-x                     1.2MB release 二进制
+└── Resources/
+    ├── AppIcon.icns                从插件 assets/icon.svg 用 qlmanage 转 1024 再 iconutil 打包
+    └── embed/dsh-deepseek-chat/    内置插件（宿主半 lib/ + 客户端半 + locale + assets）
+        └── node_modules/zod/       裁剪过：删 src/(3.7M)、v3、mini、v4-mini、locales、*.d.ts、*.map
+```
+
+整包 **5.5MB**（Electron 版是 250MB 量级）。ad-hoc 签名（`codesign --force --deep --sign -`），本机自用足够；分发给别人要真证书 + 公证。
+
+### 14.2 内置插件为什么不用 `--patch`
+
+试过：patch 里写 `name: ./dsh-deepseek-chat`，`--dump-config` 会把它解析成
+`file:///…/Contents/Resources/embed/dsh-deepseek-chat`，看着能挂上。**但加载会失败**：
+
+```
+ERR_UNSUPPORTED_DIR_IMPORT  Directory import '…/dsh-deepseek-chat' is not supported
+resolving ES modules
+```
+
+而且就算绕过去，也拿不到 bundle 语义——`dsh.bundle.patch`（宿主半）和 `dsh.client`
+（客户端半）两处都要生效，只有走 bundle 机制才行。
+
+所以改成**装进 profile**（`src/embed.rs`）：
+
+1. `embed_dir()`：`current_exe()` → `Contents/Resources/embed/dsh-deepseek-chat`；
+2. **profile 里已经装了同名 bundle 就一个字节都不动**（Cordis 允许同 id 出现两次，
+   重复加载会得到两个插件实例）；
+3. 没装才 `copy_tree` 到 `profiles/<p>/node_modules/dsh-deepseek-chat`，连插件自带的
+   `node_modules/zod` 一起搬（Node 从插件目录往上找就能命中）；
+4. 改 profile 的 `package.json`：写进 `dependencies` 和 `dsh.profile.bundles`。
+   用 `serde_json` + `preserve_order`，避免把用户原有的键按字母重排；
+   先写 `.dshx-tmp` 再 `rename`，中途被打断不会留半个文件；校验失败就回滚目录。
+
+**不调 pnpm**：直接落盘。pnpm 要联网、要锁文件，离线自包含的方案里是负担。
+
+### 14.3 端到端验证
+
+用一个空 profile（`DSH_HOME=/tmp/embedhome`，只软链了用户已有的依赖）验证：
+
+```
+[embed-test] embed dir = Some("…/dist/dsh-x.app/Contents/Resources/embed/dsh-deepseek-chat")
+[embed-test] 已安装?   = false
+[embed-test] 结果: 本次已安装
+[embed-test] 现在已安装? = true
+```
+
+然后 `DSH_HOME=/tmp/embedhome dsh web --port 3399` 启动，**没有** `cannot resolve
+profile bundle "dsh-deepseek-chat"`（另外 3 个真没装的 bundle 照旧 skip），并且抓回的
+页面 boot payload 里出现了：
+
+```
+deepseek-chat/client.js
+deepseek-chat-import/client.js
+```
+
+即客户端半确实被注入 → 内置插件链路完整。
+
+**再次运行同一命令会静默跳过**（`Ok(false)`），幂等。
+
+### 14.4 打包后才暴露的 bug：Finder 里找不到 dsh
+
+`resolve_dsh` 原来只认 `PATH` 和 `~/.nvm/versions/node/*/bin/dsh`。从 Finder 双击启动时
+`PATH` 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，而本机 node 是 **fnm** 装的
+（`~/.local/share/fnm/aliases/default/bin/dsh`）→ 直接起不来。
+
+补成四级兜底：
+
+1. 显式 `DSH_X_BIN`；
+2. `PATH`；
+3. 已知安装位置逐个探：fnm alias（`~/.local/share/fnm/aliases/default/bin/dsh`、
+   `~/.fnm/…`）、volta、`~/.local/bin`、bun、`/opt/homebrew/bin`、`/usr/local/bin`；
+4. `~/.nvm/versions/node` 与 `~/.local/share/fnm/node-versions` 里取版本号最大的；
+5. 最后问登录 shell：`$SHELL -lic 'command -v dsh'`（读 `.zprofile`，nvm/fnm 在这里
+   初始化；慢 200–500ms，只在前面全落空时走）。
+
+自检（模拟 Finder 的窄 PATH）：
+
+```
+$ env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" DSH_X_RESOLVE_TEST=1 ./dsh-x
+[resolve-test] 找到 /Users/xfeng/.local/share/fnm/aliases/default/bin/dsh
+```
+
+### 14.5 打包后实测（`DSH_X_PORT=3199 DSH_X_METRICS=1`，macOS 26.7.3 / arm64）
+
+| 时机 | 壳 footprint | 壳 RSS | dsh | 页面 | 合计 |
+|---|---|---|---|---|---|
+| 活跃（加载完成） | **26MB** | 81–87MB | 308–500MB | 367–430MB | **722–938MB** |
+| AutoHide 后卸页面 | **26MB** | 77–86MB | 128–143MB | **26MB** | **192–195MB** |
+| 唤醒后 | 27MB | 80–87MB | 250–254MB | 393–430MB | 566–680MB |
+
+生命周期日志（同一轮里 hide → wake 都走通）：
+
+```
++ 36934ms AutoHide 事件
+hibernate: 卸载页面 -> about:blank
++ 91933ms Show 事件
+wake: 页面还在，直接显示，不重载
+```
+
+结论：**壳本身 26MB，是整机成本里唯一由我们控制的部分**；页面和 dsh 的省法靠休眠，
+隐藏后整机 760MB → 192MB。
+
+### 14.6 插件下线（2026-12-18）
+
+`dsh-deepseek-chat` 的内嵌网页（chat.deepseek.com）在 dsh-x 里始终走不到可用状态，
+表现为 CHAT 面板留白 + 「CHAT 界面适配超时」。排查到两条根因线索：
+
+1. `assets/guest-bridge.js` 里 `st.url` **只在 `loadURL()` 时被赋值**，真实导航、重定向、
+   SPA 路由变化都不会更新它 → 插件用 `current.getURL()` 判断「是否已在
+   `https://chat.deepseek.com`」（`approvedOrigin()`）会读到旧值，`documentReady`
+   永不置真，`adapt()` 直接 return，30s 后 `WEBSITE_BOOTSTRAP_TIMEOUT` 触发超时文案；
+2. 即便 URL 修好，`adapt()` 还要求 `snapshot.authorizationStatus === 'authorized'`，
+   而插件要求粘贴 chat.deepseek.com 的 `userToken` 才算授权——这一步与实际使用预期不符。
+
+按用户要求先下线，不再内嵌：
+
+- 从 profile 摘除：`dependencies` / `dsh.profile.bundles` 去掉 `dsh-deepseek-chat`，
+  `cordis.patch.yml` 删掉 `- id: deepseek-chat` 整块，`node_modules/dsh-deepseek-chat` 删除；
+  备份在 `/tmp/dshx-plugin-backup`（9.5M）。
+- `scripts/make-app.sh` 的 `--embed` 改为**opt-in**（默认不内置），整包从 5.5MB 降到 1.6MB；
+  `src/embed.rs` 保留（`Resources/embed/` 不存在时 `embed_dir()` 返回 `None`，自动 no-op）。
+- 源码 `plugins/dsh-deepseek-chat/` 保留在仓库里（未被 git 跟踪，2.2MB），随时可 `--embed` 回来。
+- **注意**：正在运行的 `dsh web`（pid 39993，3080）在启动时已加载插件，只有重启它 CHAT 标签
+  才会消失；而当前 GUI 会话正是它提供的，所以没有自动重启。

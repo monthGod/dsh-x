@@ -339,157 +339,134 @@ unsafe fn ns_string(s: *mut objc2::runtime::AnyObject) -> String {
 
 /// 右键菜单里去掉「重新加载」。
 ///
-/// WKWebView 的原生菜单由 WebKit 自己拼，WebKit 没开这个口子；但它走的是标准
-/// `-[NSView willOpenMenu:withEvent:]`，所以在那层把条目摘掉最省事：
-///
-/// - 换掉 `WKContentView` 上的 IMP，先调原实现让 WebKit 把菜单拼好，再删条目；
-/// - 只删 action 里带 `reload` 的项（标题兜底匹配），拷贝/粘贴/查找/翻译等原样保留；
-/// - 如果 `WKContentView` 自己没声明这个方法（继承自 NSView），就 `class_addMethod`
-///   补一个，避免把超类的方法一起换掉。
-///
-/// 注意：`WKContentView` 是上了首页之后才建出来的，所以调用点放在页面加载完成之后，
-/// 并且只会真正生效一次（内部去重）。
+/// 为什么拦 NSMenu 的类方法：WebKit 的 WKView 弹右键菜单靠
+/// `+[NSMenu popUpContextMenu:withEvent:forView:]`（或带定位的那个重载），
+/// 既不经过 `willOpenMenu:`，也不经过 `menuForEvent:`——两条都实测打不上。
+/// 类方法是所有菜单弹出的必经之路，在这里摘掉 reload 项最可靠。
 #[cfg(target_os = "macos")]
-pub fn strip_context_menu_reload(window: *mut objc2::runtime::AnyObject) {
+pub fn strip_context_menu_reload(_window: *mut objc2::runtime::AnyObject) {
     use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
-    use objc2::sel;
-    use std::sync::atomic::{AtomicPtr, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
 
-    static ORIG: OnceLock<Imp> = OnceLock::new();
-    static CLASS_PTR: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
-    /// 装过一次就不再找（页面刷新会重建内容视图，IMP 是打在类上的，仍然有效）
-    static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if INSTALLED.load(Ordering::Relaxed) {
-        return;
-    }
+    static ORIG_CTX: OnceLock<Imp> = OnceLock::new();
+    static ORIG_POS: OnceLock<Imp> = OnceLock::new();
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-    unsafe extern "C-unwind" fn will_open_menu(
+    type CtxFn =
+        unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject, *mut AnyObject);
+    type PosFn = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut AnyObject,
+        crate::chrome::geom::CGPoint,
+        *mut AnyObject,
+    ) -> bool;
+
+    unsafe extern "C-unwind" fn pop_up_context_menu(
         this: *mut AnyObject,
         cmd: Sel,
         menu: *mut AnyObject,
         event: *mut AnyObject,
+        view: *mut AnyObject,
     ) {
-        if let Some(orig) = ORIG.get() {
-            let call: unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject) =
-                unsafe { std::mem::transmute(*orig) };
-            unsafe { call(this, cmd, menu, event) };
+        if !menu.is_null() {
+            unsafe { remove_reload_items(menu) };
         }
-        unsafe { remove_reload_items(menu) };
+        if let Some(orig) = ORIG_CTX.get().copied() {
+            let f: CtxFn = unsafe { std::mem::transmute(orig) };
+            unsafe { f(this, cmd, menu, event, view) };
+        }
     }
 
-    /// 在视图树里找 WKContentView 的类（WebKit 私有类，按名字认）。
-    /// 从窗口 contentView 往下走，深度放宽——WKCursorView/WKScrollView 那几层不好预测。
-    unsafe fn find_content_view(view: *mut AnyObject, depth: usize) -> Option<&'static AnyClass> {
-        use objc2::msg_send;
-        if view.is_null() || depth > 24 {
-            return None;
+    unsafe extern "C-unwind" fn pop_up_positioning_item(
+        this: *mut AnyObject,
+        cmd: Sel,
+        item: *mut AnyObject,
+        point: crate::chrome::geom::CGPoint,
+        view: *mut AnyObject,
+    ) -> bool {
+        // 类方法里 self 就是 NSMenu 实例
+        if !this.is_null() {
+            unsafe { remove_reload_items(this) };
         }
-        let cls = unsafe { &*(view as *const AnyObject) }.class();
-        if cls.name().to_string_lossy().contains("ContentView") {
-            return Some(unsafe { std::mem::transmute::<&AnyClass, &'static AnyClass>(cls) });
+        if let Some(orig) = ORIG_POS.get().copied() {
+            let f: PosFn = unsafe { std::mem::transmute(orig) };
+            return unsafe { f(this, cmd, item, point, view) };
         }
-        let subs: *mut AnyObject = unsafe { msg_send![view, subviews] };
-        if subs.is_null() {
-            return None;
-        }
-        let n: usize = unsafe { msg_send![subs, count] };
-        for i in 0..n {
-            let sub: *mut AnyObject = unsafe { msg_send![subs, objectAtIndex: i] };
-            if let Some(found) = unsafe { find_content_view(sub, depth + 1) } {
-                return Some(found);
-            }
-        }
-        None
-    }
-
-    /// 调试：把视图树里的类名打一遍（只在 DSH_X_DEBUG_VIEWS 下用）
-    unsafe fn dump_view_tree(view: *mut AnyObject, depth: usize) {
-        use objc2::msg_send;
-        if view.is_null() || depth > 24 {
-            return;
-        }
-        let cls = unsafe { &*(view as *const AnyObject) }.class();
-        eprintln!("[views] {}{}", "  ".repeat(depth), cls.name().to_string_lossy());
-        let subs: *mut AnyObject = unsafe { msg_send![view, subviews] };
-        if subs.is_null() {
-            return;
-        }
-        let n: usize = unsafe { msg_send![subs, count] };
-        for i in 0..n {
-            let sub: *mut AnyObject = unsafe { msg_send![subs, objectAtIndex: i] };
-            unsafe { dump_view_tree(sub, depth + 1) };
-        }
+        false
     }
 
     unsafe {
-        use objc2::msg_send;
-        // 类直接从 WebKit 里查，不需要实例：macOS 上真正接输入/右键的是 `WKView`
-        // （不在 subviews 里，靠 layer 托管），`WKContentView` 是别的平台的叫法。
-        let cls = ["WKView", "WKContentView"]
-            .iter()
-            .find_map(|n| {
-                let c = std::ffi::CString::new(*n).ok()?;
-                objc2::runtime::AnyClass::get(&c)
-            })
-            .or_else(|| {
-                let content: *mut AnyObject = msg_send![window, contentView];
-                if std::env::var_os("DSH_X_DEBUG_VIEWS").is_some() {
-                    unsafe { dump_view_tree(content, 0) };
-                }
-                unsafe { find_content_view(content, 0) }
-            });
-        let Some(cls) = cls else {
-            eprintln!("[dsh-x] 没找到 WKView，右键菜单保持原样");
+        let Some(cls) = AnyClass::get(c"NSMenu") else {
+            eprintln!("[dsh-x] 找不到 NSMenu");
             return;
         };
-        let sel_will = sel!(willOpenMenu:withEvent:);
-        let imp: Imp = std::mem::transmute::<
-            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
-            Imp,
-        >(will_open_menu);
-
-        // 只看「这个类自己声明的」方法：class_getInstanceMethod 会顺着继承往上找，
-        // 拿到 NSView 的那份就成全局替换了。
-        let own = cls.instance_methods().iter().any(|m| m.name() == sel_will);
-        if own {
-            let Some(method) = cls.instance_method(sel_will) else {
-                eprintln!("[dsh-x] 取 willOpenMenu: 失败，右键菜单保持原样");
-                return;
-            };
-            let prev = method.set_implementation(imp);
-            let _ = ORIG.set(prev);
-        } else {
-            // 没声明就补一个，原实现从 NSView 那份拿
-            let Some(super_method) = objc2::runtime::AnyClass::get(c"NSView")
-                .and_then(|c| c.instance_method(sel_will))
-            else {
-                eprintln!("[dsh-x] NSView 上也没有 willOpenMenu:，跳过");
-                return;
-            };
-            let prev = super_method.implementation();
-            let types = objc2::ffi::method_getTypeEncoding(
-                super_method as *const objc2::runtime::Method,
-            );
-            let added = objc2::ffi::class_addMethod(
-                cls as *const AnyClass as *mut AnyClass,
-                sel_will,
-                imp,
-                types,
-            );
-            if !added.as_bool() {
-                eprintln!("[dsh-x] class_addMethod(willOpenMenu:) 失败，跳过");
-                return;
-            }
-            let _ = ORIG.set(prev);
+        if INSTALLED.swap(true, Ordering::SeqCst) {
+            return;
         }
-        let _ = CLASS_PTR.swap(cls as *const _ as *mut std::ffi::c_void, Ordering::Relaxed);
-        INSTALLED.store(true, Ordering::Relaxed);
-        eprintln!(
-            "[dsh-x] 右键菜单已接管: {} (声明于自身={own})",
-            cls.name().to_string_lossy()
-        );
+        let meta = cls.metaclass();
+
+        // +popUpContextMenu:withEvent:forView:
+        let sel_ctx = objc2::sel!(popUpContextMenu:withEvent:forView:);
+        let m_ctx = objc2::ffi::class_getClassMethod(cls, sel_ctx);
+        if !m_ctx.is_null() {
+            let types = objc2::ffi::method_getTypeEncoding(m_ctx);
+            let orig: Imp = objc2::ffi::method_getImplementation(m_ctx).expect("NSMenu 类方法无实现");
+            let imp: Imp = std::mem::transmute::<CtxFn, Imp>(pop_up_context_menu as CtxFn);
+            let method = &*(m_ctx as *const objc2::runtime::Method);
+            let _: Imp = method.set_implementation(imp);
+            let _ = ORIG_CTX.set(orig);
+            let _ = types;
+            eprintln!("[dsh-x] 右键菜单已接管: +popUpContextMenu:withEvent:forView:");
+        }
+
+        // +popUpMenuPositioningItem:atLocation:inView:
+        let sel_pos = objc2::sel!(popUpMenuPositioningItem:atLocation:inView:);
+        let m_pos = objc2::ffi::class_getClassMethod(cls, sel_pos);
+        if !m_pos.is_null() {
+            let orig: Imp = objc2::ffi::method_getImplementation(m_pos).expect("NSMenu 类方法无实现");
+            let imp: Imp = std::mem::transmute::<PosFn, Imp>(pop_up_positioning_item as PosFn);
+            let method = &*(m_pos as *const objc2::runtime::Method);
+            let _: Imp = method.set_implementation(imp);
+            let _ = ORIG_POS.set(orig);
+            eprintln!("[dsh-x] 右键菜单已接管: +popUpMenuPositioningItem:atLocation:inView:");
+        }
+
+        let _ = meta;
     }
+}
+
+/// 在视图树里找 WKContentView 的类（WebKit 私有类，按名字认）。
+#[cfg(target_os = "macos")]
+unsafe fn find_content_view(
+    view: *mut objc2::runtime::AnyObject,
+    depth: usize,
+) -> Option<&'static objc2::runtime::AnyClass> {
+    use objc2::runtime::AnyObject;
+    use objc2::msg_send;
+    if view.is_null() || depth > 24 {
+        return None;
+    }
+    let cls = unsafe { &*(view as *const AnyObject) }.class();
+    if cls.name().to_string_lossy().contains("ContentView") {
+        // SAFETY: 类对象与进程同寿命
+        return Some(unsafe {
+            std::mem::transmute::<&objc2::runtime::AnyClass, &'static objc2::runtime::AnyClass>(cls)
+        });
+    }
+    let subs: *mut AnyObject = unsafe { msg_send![view, subviews] };
+    if subs.is_null() {
+        return None;
+    }
+    let n: usize = unsafe { msg_send![subs, count] };
+    for i in 0..n {
+        let sub: *mut AnyObject = unsafe { msg_send![subs, objectAtIndex: i] };
+        if let Some(found) = unsafe { find_content_view(sub, depth + 1) } {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]

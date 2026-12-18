@@ -33,10 +33,14 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Self {
-        let port = std::env::var("DSH_X_PORT")
+        // 端口策略：默认 3380（避开 `dsh web` 常用的 3000/3080/3180，
+        // 也方便固定端口做隧道转发）。被占就顺序往上找，最后退回系统临时端口。
+        // DSH_X_PORT 可以强制指定。
+        let preferred = std::env::var("DSH_X_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(3080);
+            .unwrap_or(3380);
+        let port = pick_port(preferred);
         Self {
             port,
             host: std::env::var("DSH_X_HOST").ok().filter(|s| !s.is_empty()),
@@ -59,6 +63,34 @@ impl Config {
         let host = self.host.clone().unwrap_or_else(|| "127.0.0.1".into());
         format!("http://{host}:{}", self.port)
     }
+}
+
+/// 找一个空闲端口：优先用期望值，被占就顺序往上找，最后退回系统分配的临时端口。
+fn pick_port(preferred: u16) -> u16 {
+    if is_free(preferred) {
+        return preferred;
+    }
+    let last = preferred.saturating_add(40);
+    for p in preferred.saturating_add(1)..=last {
+        if is_free(p) {
+            eprintln!("[dsh-x] 端口 {preferred} 已被占用，改用 {p}");
+            return p;
+        }
+    }
+    let p = ephemeral_port();
+    eprintln!("[dsh-x] 端口 {preferred}~{last} 都不可用，改用临时端口 {p}");
+    p
+}
+
+fn is_free(port: u16) -> bool {
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+fn ephemeral_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map(|a| a.port())
+        .unwrap_or(3180)
 }
 
 pub fn env_u64(k: &str) -> Option<u64> {

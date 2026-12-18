@@ -19,8 +19,25 @@ muda = "0.22"
 libc = "0.2"
 block2 = "0.6"
 objc2 = { version = "0.6", default-features = false, features = ["std", "exception"] }
-objc2-web-kit = { version = "0.3", default-features = false }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
+    "WKUserContentController",
+    "WKUserScript",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSString",
+    "NSGeometry",
+    "NSURL",
+    "NSURLRequest",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes"] }
+# preserve_order：改 profile 的 package.json 时不要按字母重排用户原有的键
+serde_json = { version = "1", features = ["preserve_order"] }
 
 [profile.release]
 opt-level = "s"

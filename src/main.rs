@@ -13,9 +13,11 @@ mod app;
 mod chrome;
 mod config;
 mod dsh;
+mod embed;
 mod errors;
 mod mac;
 mod filedialog;
+mod guest;
 mod menu;
 mod metrics;
 mod pages;
@@ -110,6 +112,25 @@ pub fn stamp() -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // 自检入口：只验内置插件的安装逻辑，不开窗口
+    if let Some(target) = std::env::var_os("DSH_X_EMBED_TEST") {
+        embed::run_self_test(&target.to_string_lossy());
+    }
+    // 自检入口：只验 dsh 可执行文件的解析（模拟 Finder 的窄 PATH）
+    if std::env::var_os("DSH_X_RESOLVE_TEST").is_some() {
+        eprintln!("[resolve-test] PATH = {:?}", std::env::var("PATH").unwrap_or_default());
+        match dsh::resolve_dsh(None) {
+            Some(p) => {
+                println!("[resolve-test] 找到 {}", p.display());
+                std::process::exit(0);
+            }
+            None => {
+                println!("[resolve-test] 没找到");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let cfg = Config::from_env();
 
     // 先记下系统里已有的页面进程，之后只统计我们自己新起的
@@ -181,6 +202,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if shell.cfg.static_mode {
         eprintln!("[dsh-x] static mode：不启动 dsh");
     } else {
+        // 打包成 .app 时自带插件：profile 里没有才装，装不下就算了，不能挡住启动
+        if let Some(msg) = embed::prepare("web") {
+            eprintln!("[dsh-x] {msg}");
+        }
         supervisor::start(
             shell.cfg.port,
             shell.base(),

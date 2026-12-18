@@ -5,7 +5,7 @@
 
 **核心目标只有一个：打包后的 App 常驻内存低。**
 
-## 现状（P1–P4 已完成，P5 打包未做）
+## 现状（P1–P5 已完成，可打包成 .app）
 
 | 阶段 | 壳 | dsh(node) | 页面进程 | 合计 |
 |------|----|-----------|----------|------|
@@ -17,6 +17,15 @@
 壳的 26MB 是恒定值，跟页面多大多复杂无关。
 
 ## 运行
+
+打成 App（推荐）：
+
+```bash
+./scripts/make-app.sh          # → dist/dsh-x.app（1.6MB，不含插件）
+open dist/dsh-x.app
+```
+
+或者直接跑二进制：
 
 ```bash
 cargo build --release
@@ -96,7 +105,8 @@ DSH_X_HOST=$(ipconfig getifaddr en0) ./target/release/dsh-x
 
 - `<input type="file">` 已接管（`NSOpenPanel`），但还没用真实上传场景验证
 - 富文本粘贴未专门验证
-- **打包（.app / DMG / 签名）未做** —— 目前只有 `cargo build --release` 的 1.1MB 二进制
+- DMG 打包与正式签名/公证未做（现在只有 `.app` + ad-hoc 签名）
+- 默认不内置插件（`--embed` 才会带）；`dsh-deepseek-chat` 内嵌网页方案已先下线，见方案文档 §14.6
 
 详细方案与实测数据见 [`docs/rust-shell-plan.md`](docs/rust-shell-plan.md)。
 
