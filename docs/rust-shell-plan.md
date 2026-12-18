@@ -728,3 +728,90 @@ wake: 页面还在，直接显示，不重载
 - 源码 `plugins/dsh-deepseek-chat/` 保留在仓库里（未被 git 跟踪，2.2MB），随时可 `--embed` 回来。
 - **注意**：正在运行的 `dsh web`（pid 39993，3080）在启动时已加载插件，只有重启它 CHAT 标签
   才会消失；而当前 GUI 会话正是它提供的，所以没有自动重启。
+
+## 15. CUA 授权向导（2026-12-19，已落地并截图验证）
+
+### 15.1 要解决的问题
+
+dsh 的 CUA 插件（`@deepseek-ai/dsh-cua` + `dsh-cua-macos`）自带一个 helper.app：
+
+```
+<dsh>/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/darwin-arm64/<bundle-sha>/DSH Computer Use.app
+```
+
+macOS 的 TCC（辅助功能 / 屏幕录制）授权是**按路径 + bundle id + 签名**绑定的。这个
+`<bundle-sha>` 目录随插件升级而变，一旦变化：
+
+- 用户之前授予的「屏幕录制 / 辅助功能」全部失效；
+- 授权面板里显示的路径是 hash 目录，用户没法找到、也没法判断点的是哪一份；
+- DSH X 与 DSH NEXT 各自带一份 `dsh-cua-macos`，两边路径不同、**bundle id 相同**
+  （`com.deepseek.harness.computer-use`），用户在系统设置里根本分不清允许的是谁。
+
+### 15.2 做法：把 helper 固定到一条稳定路径
+
+`src/runtime/cua.rs:123 pin_helper()` 在每次拉起 dsh 之前，把 vendor 的 `.app`
+用 `ditto` 复制到：
+
+```
+~/Library/Application Support/dsh-x/Computer Use/current/DSH Computer Use.app
+```
+
+`current/.bundle` 存 bundle sha，只有 vendor 换了才重拷（`ditto` 保留签名与
+quarantine 属性，实测 `codesign -v` 通过）。再把**这一份**通过 dsh 的 `--patch`
+注入配置，让插件用固定路径而不是 hash 路径：
+
+`src/runtime/cua.rs:164 overlay_patch()` 生成 `…/Computer Use/cua-helper.yml`：
+
+```yaml
+- id: ui-cua
+  name: "@deepseek-ai/dsh-cua"
+  config:
+    helperPath: <pinned.app>/Contents/MacOS/dsh-cua-native
+```
+
+`src/runtime/dsh.rs:263` 在 `dsh web` 命令行后追加 `--patch <该文件>`：
+
+- 不改用户的 `~/.dsh/profiles/web/cordis.patch.yml`（不偷偷改用户配置，升级/卸载不留垃圾）；
+- `--patch` 在 profile 层之后叠加，可重复，正好是「本次启动临时生效」的语义；
+- 插件侧 `helperPath` 必须是**可执行文件的绝对路径**（它 `realpath` 后 `readFile` 算
+  sha256 作 runtimeKey，再以 `argv[0]` spawn `--ensure-shared`），所以填
+  `…/DSH Computer Use.app/Contents/MacOS/dsh-cua-native`，不是 `.app` 目录。
+
+好处：升级 dsh/插件后 hash 目录变了，壳会重新 `ditto` 到同一路径，**TCC 授权不掉**
+（csreq 认的是签名与路径，不是文件指纹）。
+
+### 15.3 引导面板：注入在 dsh 自己的「系统权限」页里
+
+不做原生向导窗口，而是在 dsh Web UI 的插件详情页（`cua` 插件文案 `title: 系统权限`）
+里补一张卡片，用户看到的权限说明、`允许 ⚙` 按钮、系统设置跳转都来自 dsh 本身，
+我们只补它没有的两件事：**这一份是哪个文件**和**怎么重置**。
+
+`assets/js/cua-panel.js`（`src/app/chrome.rs:33 include_str!`）刻意不依赖 React 生成的
+类名（dsh 升级会变）：
+
+1. 找文字为「屏幕录制」的叶子节点；
+2. 向上找同时含「辅助功能」和「允许」的最小容器 —— 那就是权限卡片；
+3. `card.appendChild(box)` 追加「DSH X 正在使用的这一份」+ 固定路径 + 三按钮
+   （在 Finder 中显示 / 打开屏幕录制设置 / 打开辅助功能设置）+「重置授权」；
+4. `MutationObserver` 300ms 去抖补挂（React 重渲染会把节点冲掉）；
+5. 重置授权要**两次点击 + 4 秒内确认**，因为 `tccutil reset` 会清掉同 bundle id 的
+   所有安装（含 DSH NEXT），这一步必须防误触。
+
+按钮走既有 IPC：`window.ipc.postMessage('dshx:cua:…')` → `src/app/shell.rs` 分流到
+`UserEvent::Cua`（`src/main.rs:452`）→ `src/runtime/cua.rs:45 handle()`。
+
+### 15.4 两条值得记住的结论
+
+1. **TCC 认的是 csreq（签名 + bundle id + 路径），不是文件指纹。** 所以「固定路径 + 同一
+   签名」能让升级不掉授权；反过来说，只要路径变一次，用户就得重新点一遍系统设置。
+2. **hash 路径对用户是不可发现路径。** 只给路径字符串等于没给；`open -R`（Finder 里显示）
+   和直接开对应隐私面板（`x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture`
+   之类）才是用户能自己走完的路。
+
+### 15.5 验证
+
+真机截图确认（面板在 dsh 真实页面上渲染正常）：两项权限均显示「已允许」，
+「DSH X 正在使用的这一份」展示固定后的路径，三按钮与「重置授权」齐备。
+
+早期想在壳里写「页面自测脚本」来绕开无截屏权限的问题，最后没有保留——面板一旦在真实
+页面上出现，脚手架就是负担，删掉了。

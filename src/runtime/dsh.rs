@@ -257,7 +257,13 @@ pub fn spawn_dsh(bin: &PathBuf, port: u16, host: Option<&str>) -> std::io::Resul
     use std::os::unix::process::CommandExt;
 
     let mut cmd = Command::new(bin);
-    cmd.args(["web", "--no-open", "--port", &port.to_string()]);
+    cmd.args(["web"]);
+    // CUA helper 固定路径：壳先把 helper 同步到固定目录，再用 --patch 让 dsh 用它。
+    // 走叠加层而不是改用户的 cordis.patch.yml —— 不偷偷改用户配置。
+    if let Some(patch) = crate::runtime::cua::overlay_patch() {
+        cmd.args(["--patch", &patch.display().to_string()]);
+    }
+    cmd.args(["--no-open", "--port", &port.to_string()]);
     // 从 Finder / LaunchServices 启动时 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，
     // 而 dsh 是 `#!/usr/bin/env node` 的脚本：找不到 node 就 exit 127，
     // 表现就是「双击 App 起不来，终端里跑却正常」。

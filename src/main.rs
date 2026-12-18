@@ -63,6 +63,8 @@ pub enum UserEvent {
     Retry,
     /// 页面里的刷新按钮 / Cmd+R
     Reload,
+    /// 「系统权限」页里的 CUA 授权助手动作
+    Cua(runtime::cua::CuaCmd),
     /// 托盘/Dock 要求显示
     Show,
     /// 退出
@@ -446,6 +448,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Err(e) = shell.webview.reload() {
                         eprintln!("[dsh-x] 刷新失败: {e}");
                     }
+                }
+                UserEvent::Cua(cmd) => {
+                    runtime::cua::handle(&shell.webview, cmd);
                 }
                 UserEvent::Show => {
                     eprintln!("[dsh-x] {} Show 事件", stamp());

@@ -247,6 +247,7 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         .with_devtools(cfg.devtools)
         // 桌面壳的「启动后注入」：<html data-platform="darwin"> + NEXT 的 window-controls 样式
         .with_initialization_script(crate::app::chrome::init_script())
+        .with_initialization_script(crate::app::chrome::cua_script())
         // Electron <webview> 的替代：window.dshDesktop + 自定义元素
         .with_initialization_script(include_str!("../../assets/guest-bridge.js"))
         // 自检：DSH_X_GUEST_SMOKE=1 时在真页面里跑一遍 <webview> 往返
@@ -287,6 +288,11 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             }
             if crate::debug() {
                 eprintln!("[dsh-x] ipc: {body}");
+            }
+            // CUA 授权助手（「系统权限」页里的那块面板）
+            if let Some(cmd) = crate::runtime::cua::CuaCmd::parse(&body) {
+                let _ = p_ipc.send_event(UserEvent::Cua(cmd));
+                return;
             }
             if body.contains("dshx:retry") {
                 let _ = p_ipc.send_event(UserEvent::Retry);

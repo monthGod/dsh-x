@@ -3,6 +3,7 @@
 //! 壳不实现任何 dsh 逻辑，只负责把它拉起来、盯住、再收掉。
 
 pub mod config;
+pub mod cua;
 pub mod dsh;
 pub mod embed;
 pub mod supervisor;
