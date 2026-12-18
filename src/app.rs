@@ -1,0 +1,385 @@
+//! 窗口与生命周期中枢：三态 UI、导航策略、隐藏/休眠、重试。
+//!
+//! 关键约束（P0 实测得出，见 docs/rust-shell-plan.md §3.3）：
+//!   - **永不重建 webview**：重建必泄漏一个 WebContent 进程（旧进程永不回收）。
+//!   - 释放页面内存只有两条路：`about:blank` 卸页面（3–5 分钟后回收）+ 停 dsh 进程组。
+//!   - 强调不存在的 selector 会 SIGABRT，任何 objc 调用前先 respondsToSelector。
+
+use std::time::{Duration, Instant};
+
+use tao::event_loop::EventLoopProxy;
+use tao::window::Window;
+use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebView, WebViewBuilder};
+
+use crate::config::Config;
+use crate::errors::{Code, Failure};
+use crate::pages;
+use crate::{dsh, supervisor, tray, UserEvent};
+
+/// 三态：加载中 / 已就绪（显示 dsh 页面）/ 出错
+#[derive(Debug)]
+#[allow(dead_code)] // Error 里保留 Failure 供日志/调试观察
+pub enum Ui {
+    Loading,
+    Ready,
+    Error(Failure),
+}
+
+pub struct App {
+    pub window: Window,
+    pub webview: WebView,
+    pub ui: Ui,
+    pub cfg: Config,
+    pub tray: tray::Tray,
+    /// 上一次成功导航的 URL（唤醒后重放）
+    pub last_url: Option<String>,
+    /// 深度休眠停了 dsh，唤醒时必须重新拉起
+    /// 复用路径：页面已加载但可能在要认证
+    pub auth_probe_armed: bool,
+    /// 本次是不是走的复用路径（决定要不要做认证探测）
+    pub reuse_mode: bool,
+    /// 渲染进程看门狗已经报过一次
+    pub renderer_retried: bool,
+    /// 页面已经被卸载（进程都退了）。只有这种情况下唤醒才需要重新导航；
+    /// 只是把窗口藏起来的话原样亮出来就行，不能重载。
+    pub hibernated: bool,
+}
+
+impl App {
+    pub fn new(window: Window, webview: WebView, cfg: Config, tray: tray::Tray) -> Self {
+        Self {
+            window,
+            webview,
+            ui: Ui::Loading,
+            cfg,
+            tray,
+            last_url: None,
+            auth_probe_armed: false,
+            reuse_mode: false,
+            renderer_retried: false,
+            hibernated: false,
+        }
+    }
+
+    pub fn base(&self) -> String {
+        self.cfg.base()
+    }
+
+    // ---------- 三态渲染：一律 load_html / load_url 在同一 webview 内完成 ----------
+
+    pub fn show_loading(&mut self) {
+        self.ui = Ui::Loading;
+        let _ = self.webview.load_html(pages::LOADING);
+    }
+
+    pub fn show_error(&mut self, f: Failure) {
+        eprintln!("[dsh-x] error {} -> {}", f.code.as_str(), f.detail);
+        let html = pages::error_page(&f);
+        let _ = self.webview.load_html(&html);
+        self.ui = Ui::Error(f);
+    }
+
+    pub fn show_sleep(&mut self) {
+        let _ = self.webview.load_html(pages::SLEEP);
+        // 2s 后清 back/forward 缓存：页面先得真的卸完，否则上一页仍被整份缓存
+        let p = crate::proxy();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2000));
+            if let Some(p) = p {
+                let _ = p.send_event(UserEvent::HibernateClear);
+            }
+        });
+    }
+
+    // ---------- 导航 ----------
+
+    pub fn navigate(&mut self, url: String) {
+        eprintln!("[dsh-x] {} navigate -> {}", crate::stamp(), dsh::redact(&url));
+        self.ui = Ui::Ready;
+        self.last_url = Some(url.clone());
+        self.hibernated = false;
+        // 只有复用路径才探认证：自己拉起的 dsh 会先换 cookie 再把 URL 洗掉 token，
+        // 那时候 URL 里也没有 token，但那是正常流程，不该探。
+        self.auth_probe_armed = self.reuse_mode && !url.contains("token=");
+        if let Err(e) = self.webview.load_url(&url) {
+            self.show_error(Failure::new(Code::RendererFailed, format!("load_url: {e}")));
+        }
+    }
+
+    /// 复用路径的认证探测：页面若停在「authentication required」就回落到自己拉起
+    pub fn probe_auth(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+        if !self.auth_probe_armed {
+            return;
+        }
+        self.auth_probe_armed = false;
+        let js = "document.body ? document.body.innerText.slice(0,200) : ''";
+        let p = proxy.clone();
+        let _ = self.webview.evaluate_script_with_callback(js, move |out| {
+            let hit = out.to_lowercase().contains("authentication required");
+            let _ = p.send_event(UserEvent::AuthProbe(hit));
+        });
+    }
+
+    // ---------- 休眠 ----------
+
+    /// 第一阶段：卸载页面（壳还在，dsh 还在跑）
+    pub fn hibernate_page(&mut self) {
+        eprintln!("[dsh-x] hibernate: 卸载页面 -> about:blank");
+        self.hibernated = true;
+        let _ = self.webview.load_url("about:blank");
+        // 直接再导航到占位页会覆盖 about:blank，所以这里分两步：
+        // 先 about:blank（真正卸载），2s 后再换成可见的「已休眠」占位。
+        let p = crate::proxy();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2000));
+            // 只有让页面进程消失，物理内存才真的还给系统：
+            // about:blank 只把脏页压缩/换出（实测 RSS 59MB 但 footprint 仍 427MB）。
+            #[cfg(target_os = "macos")]
+            crate::metrics::kill_page_process();
+            if let Some(p) = p {
+                let _ = p.send_event(UserEvent::HibernateClear);
+                let _ = p.send_event(UserEvent::Sleeped);
+            }
+        });
+    }
+
+    /// 清 back/forward 缓存：不然后退栈里那份页面仍占着内存
+    pub fn clear_bfcache(&mut self) {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            use objc2::runtime::AnyObject;
+            use wry::WebViewExtMacOS;
+            let wk = self.webview.webview();
+            let caught = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+                let bfl: *mut AnyObject = objc2::msg_send![&*wk, backForwardList];
+                if bfl.is_null() {
+                    return;
+                }
+                let responds: bool = objc2::msg_send![bfl, respondsToSelector: objc2::sel!(_clear)];
+                if responds {
+                    let _: () = objc2::msg_send![bfl, _clear];
+                    eprintln!("[dsh-x] backForwardList._clear ok");
+                }
+            }));
+            if let Err(e) = caught {
+                eprintln!("[dsh-x] _clear raised: {e:?}");
+            }
+        }
+    }
+
+    // ---------- 唤醒 ----------
+
+    pub fn wake(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+        // 黄色按钮最小化过的话要先还原，否则点了不出窗口
+        if self.window.is_minimized() {
+            self.window.set_minimized(false);
+        }
+        self.window.set_visible(true);
+        // 每次显隐都会让 AppKit 重新布局标题栏，红绿灯要跟着摆回去
+        #[cfg(target_os = "macos")]
+        crate::chrome::reposition_silent(&self.window);
+        self.window.set_focus();
+        self.tray.set_visible(true);
+
+        // dsh 没在跑（崩溃、或被杀）才重拉；否则直接重放上次的带 token 的 URL
+        if dsh::probe(&self.base()) != dsh::Probe::Http {
+            self.show_loading();
+            eprintln!("[dsh-x] wake: dsh 不在，重新拉起");
+            supervisor::start(
+                self.cfg.port,
+                self.base(),
+                self.cfg.bin.clone(),
+                self.cfg.host.clone(),
+                proxy.clone(),
+            );
+            return;
+        }
+        // 只有页面真的被卸载过才需要重新导航。
+        // 关窗后短时间再打开（页面还活着）就只是把窗口亮出来，页面状态原样保留。
+        if !self.hibernated {
+            eprintln!("[dsh-x] wake: 页面还在，直接显示，不重载");
+            return;
+        }
+        self.hibernated = false;
+        if let Some(url) = self.last_url.clone() {
+            self.navigate(url);
+        }
+    }
+
+    pub fn hide(&mut self) {
+        eprintln!("[dsh-x] {} hide()", crate::stamp());
+        self.window.set_visible(false);
+    }
+
+    // ---------- 渲染进程自愈 ----------
+
+    /// 看门狗报死：只重载一次；再死就上错误页（不重建 webview）
+    pub fn on_renderer_dead(&mut self) {
+        if self.renderer_retried {
+            self.show_error(Failure::new(Code::RendererFailed, "页面进程反复终止"));
+            return;
+        }
+        self.renderer_retried = true;
+        eprintln!("[dsh-x] 渲染进程终止，静默重载一次");
+        if let Some(url) = self.last_url.clone() {
+            let _ = self.webview.load_url(&url);
+        } else {
+            self.show_loading();
+        }
+    }
+}
+
+/// 建 webview：所有 handler 都在这里一次性装好（webview 永不重建）
+pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEvent>) -> wry::Result<WebView> {
+    let p_nav = proxy.clone();
+    let p_ipc = proxy.clone();
+    // 拖动要同步调 AppKit，闭包里得拿着窗口指针
+    #[cfg(target_os = "macos")]
+    let ns_ptr = {
+        use tao::platform::macos::WindowExtMacOS;
+        window.ns_window() as usize
+    };
+    let nav_host = cfg.host.clone();
+    let nav_host2 = cfg.host.clone();
+
+    let mut builder = WebViewBuilder::new()
+        .with_html(pages::LOADING)
+        .with_devtools(cfg.devtools)
+        // 桌面壳的「启动后注入」：<html data-platform="darwin"> + NEXT 的 window-controls 样式
+        .with_initialization_script(crate::chrome::init_script())
+        // macOS 14+：视图不可见时挂起页面进程（省 CPU，也帮内存）
+        .with_background_throttling(wry::BackgroundThrottlingPolicy::Suspend)
+        // 外链交给系统浏览器，webview 内一律拒绝
+        .with_navigation_handler(move |url: String| {
+            if is_internal(&url, nav_host.as_deref()) {
+                return true;
+            }
+            eprintln!("[dsh-x] 外链交给系统浏览器: {url}");
+            let _ = std::process::Command::new("open").arg(&url).spawn();
+            let _ = &p_nav;
+            false
+        })
+        // window.open 一律拒绝并外开
+        .with_new_window_req_handler(move |url: String, _features| {
+            if is_internal(&url, nav_host2.as_deref()) {
+                return NewWindowResponse::Allow;
+            }
+            let _ = std::process::Command::new("open").arg(&url).spawn();
+            NewWindowResponse::Deny
+        })
+        // 错误页的「重试」按钮走这里
+        .with_ipc_handler(move |req| {
+            let body = req.body().to_string();
+            eprintln!("[dsh-x] ipc: {body}");
+            if body.contains("dshx:retry") {
+                let _ = p_ipc.send_event(UserEvent::Retry);
+            }
+            // 顶部留白带按下 / 双击：WKWebView 不认 -webkit-app-region，只能回调原生。
+            // 拖动必须在这里同步做——转成 UserEvent 之后当前事件已经没了。
+            else if body.contains("dshx:drag") {
+                #[cfg(target_os = "macos")]
+                {
+                    let r = crate::chrome::drag_now(ns_ptr);
+                    eprintln!("[dsh-x] 拖动: {r}");
+                }
+            } else if body.contains("dshx:zoom") {
+                let _ = p_ipc.send_event(UserEvent::ZoomWindow);
+            } else if body.contains("dshx:reload") {
+                let _ = p_ipc.send_event(UserEvent::Reload);
+            }
+        })
+        // 下载落到 ~/Downloads
+        .with_download_started_handler(|url: String, path: &mut std::path::PathBuf| {
+            let name = url.rsplit('/').next().unwrap_or("download").split('?').next().unwrap_or("download");
+            if let Some(home) = std::env::var_os("HOME") {
+                *path = std::path::PathBuf::from(home).join("Downloads").join(name);
+            }
+            eprintln!("[dsh-x] download -> {}", path.display());
+            true
+        })
+        // 摄像头/麦克风/剪贴板放行，其余走默认
+        .with_permission_handler(|kind: PermissionKind| match kind {
+            PermissionKind::Camera | PermissionKind::Microphone | PermissionKind::ClipboardRead => {
+                PermissionResponse::Allow
+            }
+            _ => PermissionResponse::Default,
+        });
+
+    // 页面加载完成：只有「不带 token 的复用路径」需要探认证
+    let p_load = proxy.clone();
+    builder = builder.with_on_page_load_handler(move |event: PageLoadEvent, url: String| {
+        if matches!(event, PageLoadEvent::Finished) {
+            let _ = p_load.send_event(UserEvent::PageLoaded(url));
+        }
+    });
+
+    let webview = builder.build(window)?;
+
+    // `<input type="file">`：wry 没暴露 runOpenPanel，这里单独补上（见 filedialog.rs）
+    #[cfg(target_os = "macos")]
+    {
+        use wry::WebViewExtMacOS;
+        let wk: *mut objc2::runtime::AnyObject = objc2::rc::Retained::as_ptr(&webview.webview())
+            as *const _ as *mut _;
+        if crate::filedialog::install(wk) {
+            eprintln!("[dsh-x] file dialog ok");
+        } else {
+            eprintln!("[dsh-x] file dialog 未能接管（上传不可用，其它正常）");
+        }
+    }
+
+    Ok(webview)
+}
+
+/// 什么算「应用内部」：本地回环 + 我们自己的占位页
+/// 是不是我们自己的页面。除了回环，还要认 DSH_X_HOST 绑的那张网卡的地址——
+/// 否则绑了局域网 IP 之后，连首屏都会被当成外链丢给系统浏览器。
+fn is_internal(url: &str, host: Option<&str>) -> bool {
+    url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || url.starts_with("http://[::1]")
+        || host.is_some_and(|h| url.starts_with(&format!("http://{h}:")) || url.starts_with(&format!("https://{h}:")))
+        || url.starts_with("about:")
+        || url.starts_with("data:")
+        || url.starts_with("blob:")
+}
+
+/// 计算下一个计时器
+pub fn next_timer(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// 渲染进程看门狗：WebView 不是 Send，只能在 UI 线程上按计时器调用。
+/// 返回 true 表示页面进程疑似已终止。
+pub fn renderer_alive(app: &App) -> bool {
+    // 占位页（加载中/休眠）不参与判断，避免误杀
+    match app.webview.url() {
+        Ok(u) if u.starts_with("about:") || u.starts_with("data:") => true,
+        _ => app.webview.evaluate_script("1").is_ok(),
+    }
+}
+
+/// 去掉标题栏但保留左侧三个按钮：内容视图铺满整个窗口。
+#[cfg(target_os = "macos")]
+pub fn hide_titlebar(window: &Window) {
+    use tao::platform::macos::WindowExtMacOS;
+    unsafe {
+        let ns = window.ns_window() as *mut objc2::runtime::AnyObject;
+        if ns.is_null() {
+            return;
+        }
+        // NSWindowStyleMaskFullSizeContentView = 1 << 15
+        let mask: usize = objc2::msg_send![ns, styleMask];
+        let _: () = objc2::msg_send![ns, setStyleMask: mask | (1usize << 15)];
+        let _: () = objc2::msg_send![ns, setTitlebarAppearsTransparent: objc2::runtime::Bool::YES];
+        // NSWindowTitleHidden = 1
+        let _: () = objc2::msg_send![ns, setTitleVisibility: 1isize];
+        let _: () = objc2::msg_send![ns, setHasShadow: objc2::runtime::Bool::YES];
+        eprintln!("[dsh-x] 标题栏已隐藏（保留红绿灯）");
+    }
+}
