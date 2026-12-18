@@ -8,6 +8,7 @@
 //!
 //! 环境变量：DSH_X_PORT / DSH_X_BIN / DSH_X_HIBERNATE_SECS / DSH_X_SUSPEND_SECS
 //!          / DSH_X_HEALTH_SECS / DSH_X_DEVTOOLS / DSH_X_STATIC
+//!          / DSH_X_LOG（=0 关日志落盘） / DSH_X_DEBUG（=1 打高频调试日志）
 
 mod app;
 mod platform;
@@ -98,9 +99,58 @@ fn install_exit_signal_handlers() {
     }
 }
 
+/// `DSH_X_DEBUG=1` 时把 IPC 探测之类的高频日志也打出来（默认静默，避免刷屏）。
+pub fn debug() -> bool {
+    std::env::var("DSH_X_DEBUG").map(|v| v != "0").unwrap_or(false)
+}
+
 pub fn stamp() -> String {
     let start = START.get_or_init(std::time::Instant::now);
     format!("+{:>6}ms", start.elapsed().as_millis())
+}
+
+/// 把 stdout/stderr 落到 `~/Library/Logs/DSH X/dsh-x.log`。
+///
+/// 从 Finder / Dock 双击启动没有终端，出问题（比如 dsh 找不到 node 直接 127）
+/// 只能靠这个文件排查。超过 2MB 轮转成 `dsh-x.log.1`，只保留一份旧的。
+/// `DSH_X_LOG=0` 可以关掉。
+fn init_logging() {
+    use std::os::unix::io::AsRawFd;
+
+    if std::env::var("DSH_X_LOG").map(|v| v == "0").unwrap_or(false) {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let dir = home.join("Library/Logs/DSH X");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join("dsh-x.log");
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let too_big = std::fs::metadata(&path).map(|m| m.len() > LIMIT).unwrap_or(false);
+    if too_big {
+        let _ = std::fs::rename(&path, dir.join("dsh-x.log.1"));
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    // 复制 fd 到 1/2：之后所有 eprintln! 和 dsh 子进程的输出都进这个文件。
+    unsafe {
+        libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO);
+        libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO);
+    }
+    eprintln!(
+        "===== {} pid={} v{} =====",
+        stamp(),
+        std::process::id(),
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -122,6 +172,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+
+    init_logging();
 
     let cfg = Config::from_env();
 

@@ -51,6 +51,16 @@ cargo build --release
 **壳就是这台机器上 3080 的主人**：只要 App 不退出（关窗只是隐藏），服务器就一直在，
 远程访问也就一直可用。
 
+### 日志
+
+从 Finder 双击启动没有终端，所有输出（含 dsh 子进程）落到：
+
+```
+~/Library/Logs/DSH X/dsh-x.log        # 超过 2MB 轮转成 dsh-x.log.1（只留一份）
+```
+
+排查「双击没反应」先看这个文件。`DSH_X_LOG=0` 可以关掉落盘。
+
 ## 行为
 
 - **点 ✕ / ⌘W** → 隐藏到托盘，dsh 继续跑（不是退出）
@@ -72,12 +82,14 @@ cargo build --release
 | `DSH_X_HEALTH_SECS` | 15 | 健康巡检间隔 |
 | `DSH_X_METRICS=1` | — | 每 10s 打印内存 |
 | `DSH_X_STATIC=1` | — | 只显示占位页（调试 UI） |
+| `DSH_X_LOG=0` | — | 关掉 `~/Library/Logs/DSH X/dsh-x.log` 落盘 |
+| `DSH_X_DEBUG=1` | — | 打开高频调试日志（IPC 探测、拖动事件），默认静默 |
 
 辅助：`./scripts/memory.sh [次数] [间隔秒]` 采样内存曲线。
 
 ## 窗口
 
-标题栏去掉了，只留左上角三个按钮（红/黄/绿），位置摆成左上角 `(16, 18)`（`src/chrome.rs` 的 `LIGHT_X` / `LIGHT_Y`）；页面顶部让出 48pt 留白带给它们，官方 UI 会把侧栏、会话头都让开——这段留白带**按住可以拖窗口，双击会缩放**，和原生标题栏一样。
+标题栏去掉了，只留左上角三个按钮（红/黄/绿），位置摆成左上角 `(16, 18)`（`src/app/chrome.rs` 的 `LIGHT_X` / `LIGHT_Y`）；页面顶部让出 48pt 留白带给它们，官方 UI 会把侧栏、会话头都让开——这段留白带**按住可以拖窗口，双击会缩放**，和原生标题栏一样。
 
 拖窗口边缘缩放时 AppKit 每帧都会把按钮摆回默认位 `(9, 9)`，所以壳监听 `NSWindowDidResizeNotification`（`chrome::watch_resize`）在**重绘之前**同步补摆回去；不能等 tao 的 `Resized` 事件，那已经晚一帧，会看见三个点先跳到左上角再弹回来。
 

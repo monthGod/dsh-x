@@ -1,6 +1,6 @@
 [package]
 name = "dsh-x"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.82"
 description = "dsh-x: 极小内存的 dsh 桌面壳（Rust + WKWebView）"

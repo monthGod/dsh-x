@@ -20,7 +20,7 @@ pub fn embed_dir() -> Option<PathBuf> {
         }
     }
     let exe = std::env::current_exe().ok()?;
-    // …/dsh-x.app/Contents/MacOS/dsh-x → …/dsh-x.app/Contents/Resources/embed
+    // …/DSH X.app/Contents/MacOS/DSH X → …/DSH X.app/Contents/Resources/embed
     let contents = exe.parent()?.parent()?;
     let dir = contents.join("Resources/embed/dsh-deepseek-chat");
     if dir.join("package.json").is_file() {

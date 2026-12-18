@@ -278,11 +278,16 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         // 错误页的「重试」按钮走这里
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
-            // guest 桥（<webview> 模拟）的消息在这里分流，不要刷日志
+            // guest 桥（<webview> 模拟）的消息在这里分流；探测日志只在 DSH_X_DEBUG=1 时打
             if crate::platform::guest::handle_ipc(&body) || crate::platform::guest::handle_smoke_ipc(&body) {
+                if crate::debug() {
+                    eprintln!("[dsh-x] ipc(guest): {body}");
+                }
                 return;
             }
-            eprintln!("[dsh-x] ipc: {body}");
+            if crate::debug() {
+                eprintln!("[dsh-x] ipc: {body}");
+            }
             if body.contains("dshx:retry") {
                 let _ = p_ipc.send_event(UserEvent::Retry);
             }
@@ -292,7 +297,10 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
                 #[cfg(target_os = "macos")]
                 {
                     let r = crate::app::chrome::drag_now(ns_ptr);
-                    eprintln!("[dsh-x] 拖动: {r}");
+                    // 鼠标每移动一次都会到这里（type=mouseMoved），只在调试时打
+                    if crate::debug() {
+                        eprintln!("[dsh-x] 拖动: {r}");
+                    }
                 }
             } else if body.contains("dshx:zoom") {
                 let _ = p_ipc.send_event(UserEvent::ZoomWindow);

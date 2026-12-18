@@ -18,7 +18,7 @@ set -uo pipefail
 COUNT="${1:-10}"
 INTERVAL="${2:-2}"
 
-SHELL_PID="$(pgrep -f 'dsh-x.app/Contents/MacOS/dsh-x|release/dsh-x' | head -1 || true)"
+SHELL_PID="$(pgrep -f 'DSH X.app/Contents/MacOS/DSH X|release/dsh-x' | head -1 || true)"
 if [[ -z "${SHELL_PID}" ]]; then
   echo "dsh-x 未运行" >&2
   exit 1

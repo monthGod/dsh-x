@@ -127,7 +127,7 @@ libc                # kill(-pgid) / setsid
 ## 4. 架构
 
 ```
-┌──────────────────────── dsh-x.app (Rust, ~8MB) ────────────────────────┐
+┌────────────────────── DSH X.app (Rust, ~1.2MB) ────────────────────────┐
 │  main thread (tao EventLoop)                                           │
 │   ├── NSWindow(1200×800) ── WKWebView(wry)  ← 唯一 webview              │
 │   ├── NSMenu: App / Edit / View / Window  (剪贴板快捷键必需, §5.2)      │
@@ -150,35 +150,44 @@ libc                # kill(-pgid) / setsid
 
 线程与 UI 的通信：全部走 `mpsc::Sender<Event>`，UI 侧用 `EventLoopProxy` 唤醒（`tao` 标准做法）。**状态机只在 supervisor 线程里改**，UI 只发命令、只渲染状态 → 天然替掉 `last` 里的 `bootGeneration`。
 
-### 4.1 代码结构（新建 crate，不放进 `last/`）
+### 4.1 代码结构
+
+> 落地后按职责分了四层（`main → app → platform / runtime → support`），
+> 依赖单向向下。每个模块的定位见 [project-structure.md](project-structure.md)。
 
 ```
 dsh-x/                       # Cargo package (bin)
 ├── Cargo.toml
 ├── src/
-│   ├── main.rs              # 单实例、启动 supervisor、跑 EventLoop
-│   ├── app.rs               # 窗口/菜单/托盘/事件分发
-│   ├── webview.rs           # wry 构建、三态导航、IPC 桥、内存策略
-│   ├── supervisor.rs        # 状态机 + 事件
-│   ├── dsh/
-│   │   ├── mod.rs
-│   │   ├── resolve.rs       # DSH_BIN → PATH → nvm
-│   │   ├── launch.rs        # spawn / 进程组 kill / stdout 抓 token
-│   │   ├── probe.rs         # TcpStream HTTP 探测 + diagnose
-│   │   ├── port.rs          # lsof 回收 + 非 dsh 占用判定
-│   │   └── url.rs           # "dsh web: <url>" 解析（含单测）
-│   ├── config.rs            # 端口 / 环境变量
-│   ├── errors.rs            # 8 个错误码 + 中文文案
-│   ├── hibernate.rs         # 隐藏计时 → 卸载 webview
-│   └── assets/
-│       ├── loading.html
-│       ├── error.html
-│       └── trayTemplate.png
-├── build.rs                 # 生成 Info.plist 变量、嵌入图标
+│   ├── main.rs              # 装配：单实例、supervisor 启动、EventLoop、菜单事件分派
+│   ├── app/                 # 壳自己的窗口语义
+│   │   ├── shell.rs         # App：三态 UI、导航策略、隐藏/休眠、重试
+│   │   ├── chrome.rs        # 隐藏标题栏、红绿灯重摆、全屏同步、右键菜单裁剪
+│   │   ├── menu.rs          # 应用菜单 + 「复制远程访问链接」
+│   │   ├── tray.rs          # 菜单栏图标与菜单项
+│   │   └── pages.rs         # 加载中 / 错误 / 休眠 三态页面（load_html 内嵌）
+│   ├── platform/            # macOS 原生能力（wry 没暴露的部分）
+│   │   ├── guest.rs         # 官网子 WKWebView 宿主（Electron <webview> 的替代）
+│   │   ├── mac.rs           # NSStatusItem + 渲染进程看门狗
+│   │   └── filedialog.rs    # <input type="file"> → NSOpenPanel
+│   ├── runtime/             # dsh 进程与配置
+│   │   ├── supervisor.rs    # 启动状态机（Probing → Spawn → Wait → Ready）
+│   │   ├── dsh.rs           # 找 dsh、spawn（含 GUI 启动的 PATH 兜底）、抓 token、回收端口
+│   │   ├── embed.rs         # 内置插件：profile 没装才从包里装
+│   │   └── config.rs        # 端口 / 环境变量
+│   └── support/             # 横切工具
+│       ├── errors.rs        # 8 个错误码 + 中文文案
+│       └── metrics.rs       # 内存度量（§8 验收）
+├── assets/                  # 注入用 JS/CSS + 图标源文件
+│   ├── guest-page.js        # 官网页面探针
+│   ├── guest-bridge.js      # 主页面 <webview> 兼容层
+│   ├── desktop-next-window-controls.css
+│   ├── AppIcon-1024.png     # DSH NEXT 鲸尾（App 图标源）
+│   └── TrayIconTemplate.png # 菜单栏模板图（+@2x）
 ├── scripts/
-│   ├── bundle.sh            # 组装 .app / 生成 .icns / 签名 / DMG
-│   └── memory.sh            # footprint 采样脚本（§8 验收）
-└── tests/                   # fake dsh 脚本 + 集成测试
+│   ├── make-app.sh          # 唯一的出包入口 → target/dist/DSH X.app
+│   └── *.sh                 # 内存/休眠验收脚本
+└── plugins/dsh-deepseek-chat/   # 随包分发的插件（--embed 时内置）
 ```
 
 预计代码量：**~1100–1500 行 Rust**（含 3 处 objc 桥）。`last` 里 8 个 JS 单测可 1:1 平移成 `#[test]`。
@@ -283,14 +292,15 @@ App 启动
 ## 7. 打包与分发
 
 ```
-dsh-x.app/
+DSH X.app/
 ├── Contents/
-│   ├── Info.plist         # CFBundleIdentifier(定死)、LSMinimumSystemVersion 14.0、
+│   ├── Info.plist         # CFBundleIdentifier(定死)、LSMinimumSystemVersion 12.0、
 │   │                      # NSAllowsLocalNetworking、NSHighResolutionCapable
-│   ├── MacOS/dsh-x        # 4–6MB (strip + LTO + opt-level="s")
+│   ├── MacOS/DSH X        # 1.2MB (strip + LTO + opt-level="s")；带空格=进程名
 │   └── Resources/
-│       ├── AppIcon.icns   # iconutil 从 1024px 生成
-│       └── trayTemplate.png
+│       ├── AppIcon.icns              # iconutil 从 assets/AppIcon-1024.png 生成（DSH NEXT 鲸尾）
+│       ├── TrayIconTemplate.png      # 菜单栏模板图（@2x 同名后缀）
+│       └── embed/                    # 仅 --embed 时存在
 ```
 
 - 体积：`.app` **8–10MB**，DMG 压缩后 **~3MB**（Electron 版 ~250MB / DMG ~90MB）。
@@ -309,7 +319,7 @@ dsh-x.app/
 footprint -p $(pgrep -f "dsh-x$")            # 壳（phys_footprint，Activity Monitor 同源）
 footprint -p $(pgrep -f "dsh web")           # dsh
 footprint -f $(pgrep -f "com.apple.WebKit.WebContent")   # 页面进程
-du -sh dsh-x.app ; du -sh dsh-skin.app
+du -sh "DSH X.app" ; du -sh dsh-skin.app
 ```
 先量 `last`（Electron）跑 DSH 的稳态，再量 Rust 版，**同一台机、同一个 dsh、同一个会话**对比。
 
@@ -535,7 +545,7 @@ dsh-deepseek-chat 插件在 CHAT 标签里用 `<webview>` 内嵌 chat.deepseek.c
 - 事件回灌：原生侧走 `window.__dshxGuestEvent({name,url,title,loading,canGoBack,canGoForward,lease})` → 元素派发同名 DOM 事件（`dom-ready`/`did-navigate`/`did-navigate-in-page`/`did-start-loading`/`did-stop-loading`/`page-title-updated`/`will-navigate`）。
 - `executeJavaScript` 走 `eval` 请求：`post({op:'eval', args:[lease, code], id})` → 原生包装成 IIFE 求值 → `window.__dshxGuestEval({id, ok, v, e})` 回灌 Promise。
 
-### 13.2 L2 原生宿主 `src/guest.rs`
+### 13.2 L2 原生宿主 `src/platform/guest.rs`
 
 - 每个 guest 一个子 `WKWebView`，`addSubview` 到主 `WKWebView`，用 `to_view_rect` 把页面坐标（CGRect，左上原点，可能已翻转）换算成 AppKit 坐标。
 - `WKWebViewConfiguration` 用 `WKWebsiteDataStore::defaultDataStore(mtm)`（**持久 store**，登录态跨重启保留）。
@@ -591,11 +601,12 @@ unsafe impl WKScriptMessageHandler for DshxHandler {
 产物结构：
 
 ```
-dist/dsh-x.app/Contents/
-├── Info.plist                      dev.dshx.shell / DSH-X / LSMinimumSystemVersion 12.0
-├── MacOS/dsh-x                     1.2MB release 二进制
+target/dist/DSH X.app/Contents/
+├── Info.plist                      dev.dshx.shell / DSH X / LSMinimumSystemVersion 12.0
+├── MacOS/DSH X                     1.2MB release 二进制（活动监视器里显示 DSH X）
 └── Resources/
-    ├── AppIcon.icns                从插件 assets/icon.svg 用 qlmanage 转 1024 再 iconutil 打包
+    ├── AppIcon.icns                从 assets/AppIcon-1024.png（DSH NEXT 鲸尾）用 iconutil 打包
+    ├── TrayIconTemplate.png(@2x)   菜单栏模板图，深浅色自动适配
     └── embed/dsh-deepseek-chat/    内置插件（宿主半 lib/ + 客户端半 + locale + assets）
         └── node_modules/zod/       裁剪过：删 src/(3.7M)、v3、mini、v4-mini、locales、*.d.ts、*.map
 ```
@@ -615,7 +626,7 @@ resolving ES modules
 而且就算绕过去，也拿不到 bundle 语义——`dsh.bundle.patch`（宿主半）和 `dsh.client`
 （客户端半）两处都要生效，只有走 bundle 机制才行。
 
-所以改成**装进 profile**（`src/embed.rs`）：
+所以改成**装进 profile**（`src/runtime/embed.rs`）：
 
 1. `embed_dir()`：`current_exe()` → `Contents/Resources/embed/dsh-deepseek-chat`；
 2. **profile 里已经装了同名 bundle 就一个字节都不动**（Cordis 允许同 id 出现两次，
@@ -633,7 +644,7 @@ resolving ES modules
 用一个空 profile（`DSH_HOME=/tmp/embedhome`，只软链了用户已有的依赖）验证：
 
 ```
-[embed-test] embed dir = Some("…/dist/dsh-x.app/Contents/Resources/embed/dsh-deepseek-chat")
+[embed-test] embed dir = Some("…/target/dist/DSH X.app/Contents/Resources/embed/dsh-deepseek-chat")
 [embed-test] 已安装?   = false
 [embed-test] 结果: 本次已安装
 [embed-test] 现在已安装? = true
@@ -713,7 +724,7 @@ wake: 页面还在，直接显示，不重载
   `cordis.patch.yml` 删掉 `- id: deepseek-chat` 整块，`node_modules/dsh-deepseek-chat` 删除；
   备份在 `/tmp/dshx-plugin-backup`（9.5M）。
 - `scripts/make-app.sh` 的 `--embed` 改为**opt-in**（默认不内置），整包从 5.5MB 降到 1.6MB；
-  `src/embed.rs` 保留（`Resources/embed/` 不存在时 `embed_dir()` 返回 `None`，自动 no-op）。
+  `src/runtime/embed.rs` 保留（`Resources/embed/` 不存在时 `embed_dir()` 返回 `None`，自动 no-op）。
 - 源码 `plugins/dsh-deepseek-chat/` 保留在仓库里（未被 git 跟踪，2.2MB），随时可 `--embed` 回来。
 - **注意**：正在运行的 `dsh web`（pid 39993，3080）在启动时已加载插件，只有重启它 CHAT 标签
   才会消失；而当前 GUI 会话正是它提供的，所以没有自动重启。

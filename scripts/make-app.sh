@@ -1,7 +1,9 @@
 #!/bin/bash
 # 把 dsh-x 打成一个独立 .app：
-#   dist/dsh-x.app/Contents/MacOS/dsh-x                      release 二进制（~1.2MB）
-#   dist/dsh-x.app/Contents/Resources/AppIcon.icns           图标（从插件 SVG 转）
+#   target/dist/DSH X.app/Contents/MacOS/DSH X                 release 二进制（~1.2MB）
+#   target/dist/DSH X.app/Contents/Resources/AppIcon.icns      图标（DSH NEXT 鲸尾）
+#
+# 可执行文件名带空格（= 活动监视器里的进程名），引用时记得加引号。
 #
 # 默认**不**内置任何插件：插件归 dsh 自己管（dsh plugin install）。
 # 加 --embed 才会把 plugins/dsh-deepseek-chat 塞进 Resources/embed/，由
@@ -39,8 +41,8 @@ echo "==> 组装 $APP"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-cp "$BIN" "$APP/Contents/MacOS/dsh-x"
-chmod +x "$APP/Contents/MacOS/dsh-x"
+cp "$BIN" "$APP/Contents/MacOS/DSH X"
+chmod +x "$APP/Contents/MacOS/DSH X"
 
 # ---------------------------------------------------------------- Info.plist
 cat > "$APP/Contents/Info.plist" <<'PLIST'
@@ -50,7 +52,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <dict>
   <key>CFBundleName</key>              <string>DSH X</string>
   <key>CFBundleDisplayName</key>       <string>DSH X</string>
-  <key>CFBundleExecutable</key>        <string>dsh-x</string>
+  <key>CFBundleExecutable</key>        <string>DSH X</string>
   <key>CFBundleIdentifier</key>        <string>dev.dshx.shell</string>
   <key>CFBundlePackageType</key>       <string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.5.0</string>
@@ -146,7 +148,7 @@ codesign --verify --deep --strict "$APP" 2>&1 | sed 's/^/    /' || echo "    (�
 
 echo
 echo "完成: $APP"
-echo "  二进制   $(du -h "$APP/Contents/MacOS/dsh-x" | cut -f1)"
+echo "  二进制   $(du -h "$APP/Contents/MacOS/DSH X" | cut -f1)"
 echo "  整包     $(du -sh "$APP" | cut -f1)"
 echo
-echo "启动: open \"$APP\"   或   \"$APP/Contents/MacOS/dsh-x\" 看日志"
+echo "启动: open \"$APP\"   或   \"$APP/Contents/MacOS/DSH X\" 看日志"
