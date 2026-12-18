@@ -22,14 +22,22 @@ pub fn install_status_item(menu: *mut c_void) -> Option<usize> {
         if item.is_null() {
             return None;
         }
-        // 图标：用系统符号（模板图，自动适配深浅色）
+        // 图标：优先用 App 包里的模板图（TrayIconTemplate.png，自动适配深浅色），
+        // 找不到才退回系统符号，保证任何打包形态都不会没有图标。
         let img_cls = objc2::class!(NSImage);
-        let name = objc2_foundation::NSString::from_str("terminal");
-        let img: *mut AnyObject = objc2::msg_send![
-            img_cls,
-            imageWithSystemSymbolName: &*name,
-            accessibilityDescription: std::ptr::null::<AnyObject>()
-        ];
+        let template_name = objc2_foundation::NSString::from_str("TrayIconTemplate");
+        let mut img: *mut AnyObject = objc2::msg_send![img_cls, imageNamed: &*template_name];
+        if !img.is_null() {
+            // 模板图：菜单栏按系统语义染色（深色栏里就是白色）
+            let _: () = objc2::msg_send![img, setTemplate: true];
+        } else {
+            let name = objc2_foundation::NSString::from_str("terminal");
+            img = objc2::msg_send![
+                img_cls,
+                imageWithSystemSymbolName: &*name,
+                accessibilityDescription: std::ptr::null::<AnyObject>()
+            ];
+        }
         let button: *mut AnyObject = objc2::msg_send![item, button];
         if !button.is_null() && !img.is_null() {
             let _: () = objc2::msg_send![button, setImage: img];

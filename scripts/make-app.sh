@@ -13,7 +13,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-APP="$ROOT/target/dist/dsh-x.app"
+APP="$ROOT/target/dist/DSH X.app"
 BIN="$ROOT/target/release/dsh-x"
 PLUGIN_SRC="$ROOT/plugins/dsh-deepseek-chat"
 
@@ -48,8 +48,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key>              <string>DSH-X</string>
-  <key>CFBundleDisplayName</key>       <string>DSH-X</string>
+  <key>CFBundleName</key>              <string>DSH X</string>
+  <key>CFBundleDisplayName</key>       <string>DSH X</string>
   <key>CFBundleExecutable</key>        <string>dsh-x</string>
   <key>CFBundleIdentifier</key>        <string>dev.dshx.shell</string>
   <key>CFBundlePackageType</key>       <string>APPL</string>
@@ -72,15 +72,8 @@ PLIST
 # ---------------------------------------------------------------- 图标
 ICON_PNG="$ROOT/assets/AppIcon-1024.png"
 ICONSET="$ROOT/target/dist/AppIcon.iconset"
-if [ -f "$PLUGIN_SRC/assets/icon.svg" ]; then
-  if [ ! -f "$ICON_PNG" ] || [ "$PLUGIN_SRC/assets/icon.svg" -nt "$ICON_PNG" ]; then
-    echo "==> 从插件 SVG 生成图标"
-    rm -rf "$ROOT/target/dist/icon-tmp" && mkdir -p "$ROOT/target/dist/icon-tmp"
-    qlmanage -t -s 1024 -o "$ROOT/target/dist/icon-tmp" "$PLUGIN_SRC/assets/icon.svg" >/dev/null 2>&1
-    cp "$ROOT/target/dist/icon-tmp/icon.svg.png" "$ICON_PNG"
-    rm -rf "$ROOT/target/dist/icon-tmp"
-  fi
-fi
+# App 图标：assets/AppIcon-1024.png（1024 见方，DSH NEXT 的鲸尾标志）
+# 菜单栏图标：assets/TrayIconTemplate.png(+@2x)，模板图，深浅色自动适配
 if [ -f "$ICON_PNG" ]; then
   rm -rf "$ICONSET" && mkdir -p "$ICONSET"
   for s in 16 32 128 256 512; do
@@ -92,6 +85,11 @@ if [ -f "$ICON_PNG" ]; then
 else
   echo "!! 没有图标，跳过（App 会用系统默认图标）"
 fi
+
+# 菜单栏模板图：NSImage imageNamed: 会去 Contents/Resources 找
+for f in TrayIconTemplate.png "TrayIconTemplate@2x.png"; do
+  [ -f "$ROOT/assets/$f" ] && cp "$ROOT/assets/$f" "$APP/Contents/Resources/$f"
+done
 
 # ---------------------------------------------------------------- 内置插件
 if [ "$EMBED" = 1 ] && [ -d "$PLUGIN_SRC/lib" ]; then
@@ -110,10 +108,12 @@ if [ "$EMBED" = 1 ] && [ -d "$PLUGIN_SRC/lib" ]; then
   ZOD_SRC="$PLUGIN_SRC/node_modules/zod"
   [ -d "$ZOD_SRC" ] || ZOD_SRC="$HOME/.dsh/profiles/web/node_modules/dsh-deepseek-chat/node_modules/zod"
   if [ -d "$ZOD_SRC" ]; then
-    cp -R "$ZOD_SRC" "$DEST/node_modules_zod_tmp" 2>/dev/null || true
-    if [ -d "$DEST/node_modules_zod_tmp" ]; then
-      mkdir -p "$DEST/node_modules"
-      mv "$DEST/node_modules_zod_tmp" "$DEST/node_modules/zod"
+    mkdir -p "$DEST/node_modules"
+    rm -rf "$DEST/node_modules/zod" "$DEST/node_modules_zod_tmp"
+    # -L：pnpm 的 node_modules/zod 本身是软链，必须解引用复制，
+    # 否则包里会留下一条指向 .pnpm store 的断链，xattr -cr 和签名都会报错
+    cp -RL "$ZOD_SRC" "$DEST/node_modules/zod" 2>/dev/null || true
+    if [ -d "$DEST/node_modules/zod" ]; then
       Z="$DEST/node_modules/zod"
       rm -rf "$Z/src" "$Z/v3" "$Z/mini" "$Z/v4-mini" "$Z/locales"
       find "$Z" -name "*.d.ts" -delete

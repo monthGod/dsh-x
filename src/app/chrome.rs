@@ -247,7 +247,7 @@ const INIT_JS: &str = r#"
 
 /// 启动时注入页面的脚本（CSS 与常量都内联进去，避免页面里再发一次请求）。
 pub fn init_script() -> String {
-    let css = include_str!("../assets/desktop-next-window-controls.css");
+    let css = include_str!("../../assets/desktop-next-window-controls.css");
     INIT_JS
         .replace("__DSHX_CSS__", &js_string(css))
         .replace("__DSHX_TOP__", &TOP_CLEARANCE.to_string())
@@ -359,7 +359,7 @@ pub fn strip_context_menu_reload(_window: *mut objc2::runtime::AnyObject) {
         *mut AnyObject,
         Sel,
         *mut AnyObject,
-        crate::chrome::geom::CGPoint,
+        crate::app::chrome::geom::CGPoint,
         *mut AnyObject,
     ) -> bool;
 
@@ -383,7 +383,7 @@ pub fn strip_context_menu_reload(_window: *mut objc2::runtime::AnyObject) {
         this: *mut AnyObject,
         cmd: Sel,
         item: *mut AnyObject,
-        point: crate::chrome::geom::CGPoint,
+        point: crate::app::chrome::geom::CGPoint,
         view: *mut AnyObject,
     ) -> bool {
         // 类方法里 self 就是 NSMenu 实例

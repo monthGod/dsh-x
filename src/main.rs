@@ -10,19 +10,9 @@
 //!          / DSH_X_HEALTH_SECS / DSH_X_DEVTOOLS / DSH_X_STATIC
 
 mod app;
-mod chrome;
-mod config;
-mod dsh;
-mod embed;
-mod errors;
-mod mac;
-mod filedialog;
-mod guest;
-mod menu;
-mod metrics;
-mod pages;
-mod supervisor;
-mod tray;
+mod platform;
+mod runtime;
+mod support;
 
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
@@ -32,9 +22,11 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 
-use app::App;
-use config::Config;
-use errors::Failure;
+use app::{chrome, menu, tray, App};
+use runtime::config::Config;
+use runtime::{dsh, embed, supervisor};
+use support::errors::Failure;
+use support::metrics;
 
 /// 壳内事件：后台线程 → UI 线程
 pub enum UserEvent {
@@ -449,17 +441,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             Event::MainEventsCleared => {
-                // 托盘菜单（muda 的全局事件通道）
-                match shell.tray.poll() {
-                    Some(tray::TrayAction::Show) => {
-                        hibernate_at = None;
-                            shell.wake(&proxy);
+                // 菜单事件：muda 只有一个全局通道，必须由这里**唯一**消费，
+                // 否则托盘项会被其他地方抢走（曾经的「点退出没反应」）。
+                while let Ok(ev) = muda::MenuEvent::receiver().try_recv() {
+                    if let Some(action) = shell.tray.action_for(&ev.id) {
+                        match action {
+                            tray::TrayAction::Show => {
+                                hibernate_at = None;
+                                shell.wake(&proxy);
+                            }
+                            tray::TrayAction::Quit => {
+                                eprintln!("[dsh-x] {} 托盘退出", stamp());
+                                // 先收掉 dsh 子进程组再退：直接从菜单退不能
+                                // 依赖 tao 的下一次循环，隐藏状态下也保证干净退出
+                                supervisor::stop();
+                                *control_flow = ControlFlow::Exit;
+                                std::process::exit(0);
+                            }
+                        }
+                    } else if ev.id.0 == menu::COPY_REMOTE_URL {
+                        menu::copy_remote_url();
                     }
-                    Some(tray::TrayAction::Quit) => {
-                        supervisor::stop();
-                        *control_flow = ControlFlow::Exit;
-                    }
-                    None => {}
                 }
 
                 let now = Instant::now();

@@ -6,7 +6,7 @@
 //! 错误页的「重试」按钮通过 `window.ipc.postMessage("dshx:retry")` 交给宿主，
 //! 对应 `with_ipc_handler`。
 
-use crate::errors::{Code, Failure};
+use crate::support::errors::{Code, Failure};
 
 pub const LOADING: &str = r#"<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">

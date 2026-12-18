@@ -11,10 +11,10 @@ use tao::event_loop::EventLoopProxy;
 use tao::window::Window;
 use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebView, WebViewBuilder};
 
-use crate::config::Config;
-use crate::errors::{Code, Failure};
-use crate::pages;
-use crate::{dsh, supervisor, tray, UserEvent};
+use crate::runtime::config::Config;
+use crate::support::errors::{Code, Failure};
+use crate::app::pages;
+use crate::{app::tray, runtime::{dsh, supervisor}, UserEvent};
 
 /// 三态：加载中 / 已就绪（显示 dsh 页面）/ 出错
 #[derive(Debug)]
@@ -135,7 +135,7 @@ impl App {
             // 只有让页面进程消失，物理内存才真的还给系统：
             // about:blank 只把脏页压缩/换出（实测 RSS 59MB 但 footprint 仍 427MB）。
             #[cfg(target_os = "macos")]
-            crate::metrics::kill_page_process();
+            crate::support::metrics::kill_page_process();
             if let Some(p) = p {
                 let _ = p.send_event(UserEvent::HibernateClear);
                 let _ = p.send_event(UserEvent::Sleeped);
@@ -177,7 +177,7 @@ impl App {
         self.window.set_visible(true);
         // 每次显隐都会让 AppKit 重新布局标题栏，红绿灯要跟着摆回去
         #[cfg(target_os = "macos")]
-        crate::chrome::reposition_silent(&self.window);
+        crate::app::chrome::reposition_silent(&self.window);
         self.window.set_focus();
         self.tray.set_visible(true);
 
@@ -246,12 +246,12 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         .with_html(pages::LOADING)
         .with_devtools(cfg.devtools)
         // 桌面壳的「启动后注入」：<html data-platform="darwin"> + NEXT 的 window-controls 样式
-        .with_initialization_script(crate::chrome::init_script())
+        .with_initialization_script(crate::app::chrome::init_script())
         // Electron <webview> 的替代：window.dshDesktop + 自定义元素
-        .with_initialization_script(include_str!("../assets/guest-bridge.js"))
+        .with_initialization_script(include_str!("../../assets/guest-bridge.js"))
         // 自检：DSH_X_GUEST_SMOKE=1 时在真页面里跑一遍 <webview> 往返
         .with_initialization_script(if std::env::var_os("DSH_X_GUEST_SMOKE").is_some() {
-            crate::guest::smoke_script()
+            crate::platform::guest::smoke_script()
         } else {
             ""
         })
@@ -279,7 +279,7 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
             // guest 桥（<webview> 模拟）的消息在这里分流，不要刷日志
-            if crate::guest::handle_ipc(&body) || crate::guest::handle_smoke_ipc(&body) {
+            if crate::platform::guest::handle_ipc(&body) || crate::platform::guest::handle_smoke_ipc(&body) {
                 return;
             }
             eprintln!("[dsh-x] ipc: {body}");
@@ -291,7 +291,7 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             else if body.contains("dshx:drag") {
                 #[cfg(target_os = "macos")]
                 {
-                    let r = crate::chrome::drag_now(ns_ptr);
+                    let r = crate::app::chrome::drag_now(ns_ptr);
                     eprintln!("[dsh-x] 拖动: {r}");
                 }
             } else if body.contains("dshx:zoom") {
@@ -328,7 +328,7 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
     let webview = builder.build(window)?;
 
     // guest 宿主：拿到主 WKWebView 才能挂子视图
-    crate::guest::register_main(&webview);
+    crate::platform::guest::register_main(&webview);
 
     // `<input type="file">`：wry 没暴露 runOpenPanel，这里单独补上（见 filedialog.rs）
     #[cfg(target_os = "macos")]
@@ -336,7 +336,7 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         use wry::WebViewExtMacOS;
         let wk: *mut objc2::runtime::AnyObject = objc2::rc::Retained::as_ptr(&webview.webview())
             as *const _ as *mut _;
-        if crate::filedialog::install(wk) {
+        if crate::platform::filedialog::install(wk) {
             eprintln!("[dsh-x] file dialog ok");
         } else {
             eprintln!("[dsh-x] file dialog 未能接管（上传不可用，其它正常）");

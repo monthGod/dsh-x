@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use tao::event_loop::EventLoopProxy;
 
-use crate::dsh;
-use crate::errors::{Code, Failure};
+use crate::runtime::dsh;
+use crate::support::errors::{Code, Failure};
 use crate::UserEvent;
 
 /// 探测后到 HTTP 就绪的总预算

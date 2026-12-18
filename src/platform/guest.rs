@@ -297,7 +297,7 @@ fn create_guest() -> Option<Retained<WKWebView>> {
     }
 
     // guest 内的探针
-    let probe_src = include_str!("../assets/guest-page.js");
+    let probe_src = include_str!("../../assets/guest-page.js");
     let probe_owned;
     let probe: &str = if std::env::var_os("DSH_X_AUTO_PROBE").is_some() {
         probe_owned = format!("window.__dshxProbe=true;{probe_src}");

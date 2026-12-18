@@ -1,9 +1,24 @@
-# dsh-x
+# DSH X（dsh-x）
 
 把 DeepSeek Harness 的 Web GUI 包成一个 Mac 桌面 App —— 用 Rust + 系统自带的 WKWebView，
 不是 Electron。
 
 **核心目标只有一个：打包后的 App 常驻内存低。**
+
+## 项目结构
+
+按职责分四层，依赖单向向下：`main → app → platform / runtime → support`。
+
+```
+src/
+  main.rs        装配 + 事件循环 + 菜单事件分派（唯一消费者）
+  app/           壳的窗口语义：shell / chrome / menu / tray / pages
+  platform/      macOS 原生能力：mac（菜单栏、看门狗）/ guest（官网子 WebView）/ filedialog
+  runtime/       dsh 进程：config / supervisor / dsh / embed
+  support/       errors / metrics
+```
+
+完整说明（含「加东西时放哪」）见 [docs/project-structure.md](docs/project-structure.md)。
 
 ## 现状（P1–P5 已完成，可打包成 .app）
 
@@ -21,8 +36,8 @@
 打成 App（推荐）：
 
 ```bash
-./scripts/make-app.sh          # → dist/dsh-x.app（1.6MB，不含插件）
-open dist/dsh-x.app
+./scripts/make-app.sh          # → target/dist/DSH X.app（~1.2MB，不含插件）
+open "target/dist/DSH X.app"
 ```
 
 或者直接跑二进制：
