@@ -115,7 +115,7 @@ define_class!(
 impl DshxHandler {
     fn new(mtm: objc2::MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc::<Self>();
-        unsafe { objc2::msg_send_id![this, init] }
+        unsafe { objc2::msg_send![this, init] }
     }
 }
 

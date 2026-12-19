@@ -229,37 +229,6 @@ pub fn strip_context_menu_reload(_window: *mut objc2::runtime::AnyObject) {
     }
 }
 
-/// 在视图树里找 WKContentView 的类（WebKit 私有类，按名字认）。
-#[cfg(target_os = "macos")]
-unsafe fn find_content_view(
-    view: *mut objc2::runtime::AnyObject,
-    depth: usize,
-) -> Option<&'static objc2::runtime::AnyClass> {
-    use objc2::runtime::AnyObject;
-    use objc2::msg_send;
-    if view.is_null() || depth > 24 {
-        return None;
-    }
-    let cls = unsafe { &*(view as *const AnyObject) }.class();
-    if cls.name().to_string_lossy().contains("ContentView") {
-        // SAFETY: 类对象与进程同寿命
-        return Some(unsafe {
-            std::mem::transmute::<&objc2::runtime::AnyClass, &'static objc2::runtime::AnyClass>(cls)
-        });
-    }
-    let subs: *mut AnyObject = unsafe { msg_send![view, subviews] };
-    if subs.is_null() {
-        return None;
-    }
-    let n: usize = unsafe { msg_send![subs, count] };
-    for i in 0..n {
-        let sub: *mut AnyObject = unsafe { msg_send![subs, objectAtIndex: i] };
-        if let Some(found) = unsafe { find_content_view(sub, depth + 1) } {
-            return Some(found);
-        }
-    }
-    None
-}
 
 #[cfg(target_os = "macos")]
 mod geom {

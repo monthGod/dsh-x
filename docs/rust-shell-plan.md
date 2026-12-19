@@ -182,7 +182,7 @@ dsh-x/                       # Cargo package (bin)
 │   ├── guest-page.js        # 官网页面探针
 │   ├── guest-bridge.js      # 主页面 <webview> 兼容层
 │   ├── desktop-next-window-controls.css
-│   ├── AppIcon-1024.png     # DSH NEXT 鲸尾（App 图标源）
+│   ├── AppIcon.png     # DSH NEXT 鲸尾（App 图标源）
 │   └── TrayIconTemplate.png # 菜单栏模板图（+@2x）
 ├── scripts/
 │   ├── make-app.sh          # 唯一的出包入口 → target/dist/DSH X.app
@@ -298,7 +298,7 @@ DSH X.app/
 │   │                      # NSAllowsLocalNetworking、NSHighResolutionCapable
 │   ├── MacOS/DSH X        # 1.2MB (strip + LTO + opt-level="s")；带空格=进程名
 │   └── Resources/
-│       ├── AppIcon.icns              # iconutil 从 assets/AppIcon-1024.png 生成（DSH NEXT 鲸尾）
+│       ├── AppIcon.icns              # iconutil 从 assets/AppIcon.png 生成（DSH NEXT 鲸尾）
 │       ├── TrayIconTemplate.png      # 菜单栏模板图（@2x 同名后缀）
 │       └── embed/                    # 仅 --embed 时存在
 ```
@@ -605,7 +605,7 @@ target/dist/DSH X.app/Contents/
 ├── Info.plist                      dev.dshx.shell / DSH X / LSMinimumSystemVersion 12.0
 ├── MacOS/DSH X                     1.2MB release 二进制（活动监视器里显示 DSH X）
 └── Resources/
-    ├── AppIcon.icns                从 assets/AppIcon-1024.png（DSH NEXT 鲸尾）用 iconutil 打包
+    ├── AppIcon.icns                从 assets/AppIcon.png（DSH NEXT 鲸尾）用 iconutil 打包
     ├── TrayIconTemplate.png(@2x)   菜单栏模板图，深浅色自动适配
     └── embed/dsh-deepseek-chat/    内置插件（宿主半 lib/ + 客户端半 + locale + assets）
         └── node_modules/zod/       裁剪过：删 src/(3.7M)、v3、mini、v4-mini、locales、*.d.ts、*.map

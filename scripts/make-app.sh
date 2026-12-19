@@ -72,9 +72,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 # ---------------------------------------------------------------- 图标
-ICON_PNG="$ROOT/assets/AppIcon-1024.png"
+ICON_PNG="$ROOT/assets/icon/AppIcon.png"
 ICONSET="$ROOT/target/dist/AppIcon.iconset"
-# App 图标：assets/AppIcon-1024.png（1024 见方，DSH NEXT 的鲸尾标志）
+# App 图标：assets/AppIcon.png（1024 见方，DSH NEXT 的鲸尾标志）
 # 菜单栏图标：assets/TrayIconTemplate.png(+@2x)，模板图，深浅色自动适配
 if [ -f "$ICON_PNG" ]; then
   rm -rf "$ICONSET" && mkdir -p "$ICONSET"
@@ -90,7 +90,7 @@ fi
 
 # 菜单栏模板图：NSImage imageNamed: 会去 Contents/Resources 找
 for f in TrayIconTemplate.png "TrayIconTemplate@2x.png"; do
-  [ -f "$ROOT/assets/$f" ] && cp "$ROOT/assets/$f" "$APP/Contents/Resources/$f"
+  [ -f "$ROOT/assets/icon/$f" ] && cp "$ROOT/assets/icon/$f" "$APP/Contents/Resources/$f"
 done
 
 # ---------------------------------------------------------------- 内置插件

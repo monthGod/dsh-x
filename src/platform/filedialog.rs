@@ -84,7 +84,7 @@ pub fn install(webview: *mut AnyObject) -> bool {
         let sel = sel!(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:);
         // v = void, @ = 对象；self + _cmd + webview + parameters + frame + completion
         let types = c"v@:@@@@";
-        let imp_fn: ffi::IMP = std::mem::transmute::<
+        let imp: objc2::runtime::Imp = std::mem::transmute::<
             unsafe extern "C-unwind" fn(
                 &AnyObject,
                 Sel,
@@ -93,9 +93,8 @@ pub fn install(webview: *mut AnyObject) -> bool {
                 *mut AnyObject,
                 *mut c_void,
             ),
-            ffi::IMP,
+            objc2::runtime::Imp,
         >(run_open_panel);
-        let imp = imp_fn.expect("run_open_panel 不是空指针");
         let added = ffi::class_addMethod(sub, sel, imp, types.as_ptr());
         if !added.as_bool() {
             ffi::objc_disposeClassPair(sub);

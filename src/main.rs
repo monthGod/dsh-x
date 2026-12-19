@@ -96,7 +96,7 @@ extern "C" fn on_exit_signal(_sig: libc::c_int) {
 fn install_exit_signal_handlers() {
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         unsafe {
-            libc::signal(sig, on_exit_signal as libc::sighandler_t);
+            libc::signal(sig, on_exit_signal as *const () as libc::sighandler_t);
         }
     }
 }
@@ -273,7 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[dsh-x] pid={} base={}", std::process::id(), shell.base());
 
     #[cfg(target_os = "macos")]
-    unsafe {
+    {
         use wry::WebViewExtMacOS;
         let wk = objc2::rc::Retained::as_ptr(&shell.webview.webview()) as *const _ as *mut std::ffi::c_void;
         metrics::set_webview(wk);
