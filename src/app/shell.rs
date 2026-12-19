@@ -250,6 +250,10 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         .with_initialization_script(crate::app::chrome::cua_script())
         // Electron <webview> 的替代：window.dshDesktop + 自定义元素
         .with_initialization_script(include_str!("../../assets/guest-bridge.js"))
+        // 页面浮层监视器：设置对话框/弹出菜单和 guest 重叠时让 guest 让位。
+        // 原生子视图永远盖在页面之上，不这么做对话框会被切掉一半（Electron
+        // 里 <webview> 是 DOM 元素，z-index 天然能压住它）。
+        .with_initialization_script(include_str!("../../assets/overlay-watch.js"))
         // 自检：DSH_X_GUEST_SMOKE=1 时在真页面里跑一遍 <webview> 往返
         .with_initialization_script(if std::env::var_os("DSH_X_GUEST_SMOKE").is_some() {
             crate::platform::guest::smoke_script()
@@ -279,6 +283,10 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         // 错误页的「重试」按钮走这里
         .with_ipc_handler(move |req| {
             let body = req.body().to_string();
+            // 页面浮层监视器：只报矩形，让位逻辑在 guest.rs
+            if crate::platform::guest::handle_overlay_ipc(&body) {
+                return;
+            }
             // guest 桥（<webview> 模拟）的消息在这里分流；探测日志只在 DSH_X_DEBUG=1 时打
             if crate::platform::guest::handle_ipc(&body) || crate::platform::guest::handle_smoke_ipc(&body) {
                 if crate::debug() {

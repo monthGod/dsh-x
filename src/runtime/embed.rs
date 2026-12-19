@@ -1,7 +1,13 @@
 //! 内置插件：让 .app 自带 dsh-deepseek-chat，不依赖用户先 `dsh plugin install`。
 //!
-//! 只在**兜底**时出手：profile 里已经装过同名 bundle 就一个字节都不动。
-//! 这一点很重要——Cordis 允许同一个 id 出现两次，重复加载会得到两个插件实例。
+//! 包里的这份是**权威副本**（fork）。判断"要不要动手"靠内容指纹，不靠版本号：
+//! 插件的版本线还被它自己的 check-compatibility 约束着，不能随手 bump，所以
+//! 每次 fork 重新构建后指纹都会变，profile 里的旧副本据此被替换。
+//!
+//! 两条边界必须守住：
+//! - Cordis 允许同一个 id 出现两次，重复加载会得到两个插件实例，所以同一份内容
+//!   绝不能重复安装（指纹相同就一个字节都不动）。
+//! - 用户自己 `dsh plugin install` 过**更新**的版本时不动手，不把别人的升级降级。
 //!
 //! 为什么不用 `--patch` 指向包内目录：patch 里 `name: ./dsh-deepseek-chat` 会被
 //! 解析成 `file:///…/dsh-deepseek-chat`，而 ESM 不支持目录导入
@@ -9,6 +15,9 @@
 //! （`dsh.bundle.patch` 宿主半 + `dsh.client` 客户端半两处都要生效）。
 
 use std::path::{Path, PathBuf};
+
+/// 标记文件：只有 App 装进去的副本才有，用来认出"这份是我们放的"。
+const MARKER: &str = ".dshx-embed.json";
 
 /// app 包内的内置插件目录：`Contents/Resources/embed/dsh-deepseek-chat`
 pub fn embed_dir() -> Option<PathBuf> {
@@ -53,27 +62,128 @@ pub fn installed(profile_dir: &Path) -> bool {
 /// 不调 pnpm：直接落盘到 node_modules。插件自带的 `node_modules/zod`
 /// 一起搬过去，Node 从插件目录往上找就能命中，不需要 profile 顶层有 zod。
 pub fn ensure_plugin(profile_dir: &Path) -> Result<bool, String> {
-    if installed(profile_dir) {
-        return Ok(false);
-    }
     let Some(src) = embed_dir() else {
         return Err("app 包里没有内置插件".into());
     };
 
     let dest = profile_dir.join("node_modules/dsh-deepseek-chat");
-    if dest.exists() {
-        // 半截残留（没 package.json）：清掉重来
-        std::fs::remove_dir_all(&dest).map_err(|e| format!("清理残留 {}: {e}", dest.display()))?;
+
+    if installed(profile_dir) {
+        let want = fingerprint(&src).ok_or("算不出内置插件指纹")?;
+        match read_marker(&dest).as_deref() {
+            // 同一份内容：不重复装（重复加载会得到两个插件实例）
+            Some(have) if have == want => return Ok(false),
+            // 我们自己之前放的旧副本：换成包里这份
+            Some(_) => eprintln!("[dsh-x] 内置插件: profile 里是旧副本，替换为包内版本"),
+            // 外部安装的（dsh plugin install）：只有不比包里新才接管
+            None => {
+                let have = read_version(&dest);
+                let want_v = read_version(&src);
+                if version_gt(&have, &want_v) {
+                    eprintln!(
+                        "[dsh-x] 内置插件: profile 里已装 {have}（比包内的 {want_v} 新），保留用户版本"
+                    );
+                    return Ok(false);
+                }
+                eprintln!("[dsh-x] 内置插件: 用包内 {want_v} 取代 profile 里的 {have}");
+            }
+        }
     }
-    copy_tree(&src, &dest).map_err(|e| format!("拷贝插件 {}: {e}", src.display()))?;
+
+    // 先整份拷到暂存目录，再整体换上去：中途失败不会留下"半个插件"
+    let staging = profile_dir.join("node_modules/.dshx-staging-dsh-deepseek-chat");
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)
+            .map_err(|e| format!("清理暂存 {}: {e}", staging.display()))?;
+    }
+    copy_tree(&src, &staging).map_err(|e| format!("拷贝插件 {}: {e}", src.display()))?;
+    let stamp = fingerprint(&src).ok_or("算不出内置插件指纹")?;
+    let marker = serde_json::json!({ "fingerprint": stamp, "version": read_version(&src) });
+    std::fs::write(
+        staging.join(MARKER),
+        serde_json::to_string_pretty(&marker).unwrap_or_default() + "\n",
+    )
+    .map_err(|e| format!("写标记 {}: {e}", staging.display()))?;
+
+    // 旧目录整体挪开再删，避免"删到一半"留下残缺副本
+    let retired = profile_dir.join("node_modules/.dshx-retired-dsh-deepseek-chat");
+    if retired.exists() {
+        let _ = std::fs::remove_dir_all(&retired);
+    }
+    let had_old = dest.exists();
+    if had_old {
+        std::fs::rename(&dest, &retired)
+            .map_err(|e| format!("挪走旧副本 {}: {e}", dest.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&staging, &dest) {
+        if had_old {
+            let _ = std::fs::rename(&retired, &dest);
+        }
+        return Err(format!("换上内置插件 {}: {e}", dest.display()));
+    }
+    let _ = std::fs::remove_dir_all(&retired);
 
     // 光有文件不会加载：还要进 profile 的 bundles 列表
     if let Err(e) = register_bundle(profile_dir) {
-        // 注册失败就把刚拷的目录撤掉，避免留下"装了但没启用"的迷惑状态
-        let _ = std::fs::remove_dir_all(&dest);
+        // 注册失败只在新装时撤掉（替换的情况原副本已被覆盖，撤掉反而更糟）
+        if !had_old {
+            let _ = std::fs::remove_dir_all(&dest);
+        }
         return Err(e);
     }
     Ok(true)
+}
+
+/// 标记文件里的指纹（`None` 表示不是 App 装的）。
+fn read_marker(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(MARKER)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("fingerprint")?.as_str().map(String::from)
+}
+
+/// `package.json` 的 version，读不到就当 0.0.0。
+fn read_version(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("package.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from))
+        .unwrap_or_else(|| "0.0.0".into())
+}
+
+/// `a` 是否严格新于 `b`。只比数字段（忽略 `-rc.1` 之类后缀）：够用且不引依赖。
+fn version_gt(a: &str, b: &str) -> bool {
+    fn parts(v: &str) -> Vec<u64> {
+        v.split(|c: char| !c.is_ascii_digit())
+            .map_while(|s| s.parse::<u64>().ok())
+            .collect()
+    }
+    let (pa, pb) = (parts(a), parts(b));
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (
+            pa.get(i).copied().unwrap_or(0),
+            pb.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+/// 内置插件的内容指纹：版本 + 真正会被加载的那几个文件的字节。
+///
+/// 用内容而不是版本号，是因为插件的版本线受它自己的 check-compatibility 约束，
+/// fork 改动不能随手 bump。重新构建后指纹变化，profile 里的旧副本因此被替换。
+fn fingerprint(dir: &Path) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for rel in ["package.json", "cordis.patch.yml", "lib/index.js", "lib/client.js"] {
+        let path = dir.join(rel);
+        let bytes = std::fs::read(&path).ok()?;
+        rel.hash(&mut hasher);
+        bytes.hash(&mut hasher);
+    }
+    Some(format!("{:016x}", hasher.finish()))
 }
 
 /// 把 `dsh-deepseek-chat` 写进 profile package.json 的 dependencies + bundles。

@@ -21,6 +21,9 @@ use objc2_web_kit::{
     WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
 };
 
+/// 不可见 guest 被挪到的 x 座标：远离任何窗口，保证它不在命中链上。
+const OFF_WINDOW_X: f64 = -60000.0;
+
 /// 页面给的矩形（CSS px，视口左上角原点）。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rect {
@@ -36,6 +39,9 @@ struct Guest {
     /// 已经加载过的地址，避免重复 load
     #[allow(dead_code)]
     loaded: Option<String>,
+    /// 页面最近一次给的矩形（CSS px）。浮层让位后要靠它把位置放回来，
+    /// 所以必须自己记一份，不能只依赖下一次 IPC。
+    rect: Rect,
 }
 
 #[derive(Default)]
@@ -45,6 +51,10 @@ struct State {
     handler: Option<Retained<DshxHandler>>,
     guests: HashMap<String, Guest>,
     next_lease: u64,
+    /// 页面自己画在最上层的浮层并集矩形（设置对话框、弹出菜单…）。
+    /// 和 guest 矩形重叠时必须让位：原生子视图永远盖在页面上，
+    /// 不然 Electron 里 z-index 能压住 <webview> 的对话框会被切掉一半。
+    overlay: Option<Rect>,
 }
 
 thread_local! {
@@ -74,6 +84,16 @@ define_class!(
             let text = text.to_string();
             // 用「哪个 webview 发来的」认领 guest
             let source = unsafe { message.webView() };
+
+            // 顶部留白带的拖动/双击缩放：必须在这一刻同步做。等回到事件循环时
+            // NSApp.currentEvent 已经是 nil，performWindowDragWithEvent: 会空转。
+            if name == "dshxDrag" || name == "dshxZoom" {
+                if let Some(view) = source.as_deref() {
+                    drag_or_zoom(view, &name);
+                }
+                return;
+            }
+
             let lease = source.as_deref().and_then(lease_of_view);
             if std::env::var_os("DSH_X_GUEST_SMOKE").is_some() {
                 eprintln!("[trace] {name} lease={lease:?} {text}");
@@ -110,6 +130,29 @@ fn handler() -> Option<Retained<DshxHandler>> {
     })
 }
 
+/// guest 顶部留白带的窗口拖动 / 双击缩放。
+///
+/// 只在 `WKScriptMessageHandler` 的同栈回调里有效：这里 `msg_send![view, window]`
+/// 拿到的是当前窗口，`chrome::drag_now` 再取 `NSApp.currentEvent`（就是这次 mousedown）。
+fn drag_or_zoom(view: &WKWebView, name: &str) {
+    use objc2::runtime::AnyObject;
+    unsafe {
+        let win: *mut AnyObject = msg_send![view, window];
+        if win.is_null() {
+            return;
+        }
+        if name == "dshxDrag" {
+            let r = crate::app::chrome::drag_now(win as usize);
+            if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+                eprintln!("[gte] guest 拖动: {r}");
+            }
+        } else {
+            // 双击标题栏的标准行为：zoom，不是最大化
+            let _: () = msg_send![win, zoom: std::ptr::null::<AnyObject>()];
+        }
+    }
+}
+
 fn lease_of_view(view: &WKWebView) -> Option<String> {
     let ptr = view as *const WKWebView as usize;
     STATE.with(|s| {
@@ -139,6 +182,103 @@ pub fn register_main(webview: &wry::WebView) {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = webview;
+    }
+}
+
+/// 页面浮层监视器（`assets/overlay-watch.js`）上报的浮层矩形。
+///
+/// 返回 true 表示这条 IPC 已被消费。载荷：`{"dshxOverlay":{x,y,w,h}}` 或
+/// `{"dshxOverlay":null}`（浮层都关掉了）。
+pub fn handle_overlay_ipc(body: &str) -> bool {
+    // 便宜的先决条件：guest 桥的消息量大，别让每条都走一次 JSON 解析
+    if !body.contains("dshxOverlay") {
+        thread_local! {
+            static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        // 临时诊断：确认 ipc 通道到底有没有消息进来
+        if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+            SEEN.with(|c| c.set(c.get() + 1));
+            if SEEN.with(|c| c.get()) <= 3 {
+                let head: String = body.chars().take(60).collect();
+                eprintln!("[gte] ipc 非浮层: {head}");
+            }
+        }
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(field) = value.get("dshxOverlay") else {
+        return false;
+    };
+    if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+        if let Some(dbg) = value.get("dshxOverlayDbg").and_then(|v| v.as_array()) {
+            for row in dbg {
+                eprintln!("[gte] cand {}", row.as_str().unwrap_or("?"));
+            }
+        }
+    }
+    let rect = if field.is_null() {
+        None
+    } else {
+        Some(Rect {
+            x: field.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            y: field.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            w: field.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            h: field.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            visible: true,
+        })
+    };
+    if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+        let n = value.get("dshxOverlayN").and_then(|v| v.as_u64()).unwrap_or(0);
+        eprintln!("[gte] overlay n={n} {:?}", rect.map(|r| (r.x, r.y, r.w, r.h)));
+    }
+    set_overlay(rect);
+    true
+}
+
+/// 记下页面浮层矩形，并让所有和它重叠的 guest 让位/复位。
+fn set_overlay(rect: Option<Rect>) {
+    let changed = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let same = match (st.overlay, rect) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                (a.x - b.x).abs() < 1.0
+                    && (a.y - b.y).abs() < 1.0
+                    && (a.w - b.w).abs() < 1.0
+                    && (a.h - b.h).abs() < 1.0
+            }
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        st.overlay = rect;
+        true
+    });
+    if !changed {
+        return;
+    }
+    match rect {
+        Some(r) => eprintln!(
+            "[dsh-x] 页面浮层 {}x{}@{},{}",
+            r.w as i64, r.h as i64, r.x as i64, r.y as i64
+        ),
+        None => eprintln!("[dsh-x] 页面浮层已关闭"),
+    }
+    // 逐个重算：让位/复位都走 place()，不再依赖下一次 rect IPC
+    let (main, targets): (Option<Retained<WKWebView>>, Vec<(Retained<WKWebView>, Rect)>) =
+        STATE.with(|s| {
+            let st = s.borrow();
+            (
+                st.main.clone(),
+                st.guests.values().map(|g| (g.view.clone(), g.rect)).collect(),
+            )
+        });
+    let Some(main) = main else { return };
+    for (view, guest_rect) in targets {
+        place(&main, &view, guest_rect, rect);
     }
 }
 
@@ -264,6 +404,7 @@ fn attach_guest(lease: &str, rect: Rect, src: &str) {
                 Guest {
                     view: view.clone(),
                     loaded: None,
+                    rect,
                 },
             );
         });
@@ -294,6 +435,20 @@ fn create_guest() -> Option<Retained<WKWebView>> {
     unsafe {
         ucc.addScriptMessageHandler_name(proto, &NSString::from_str("dshxGuest"));
         ucc.addScriptMessageHandler_name(proto, &NSString::from_str("dshxEval"));
+        ucc.addScriptMessageHandler_name(proto, &NSString::from_str("dshxDrag"));
+        ucc.addScriptMessageHandler_name(proto, &NSString::from_str("dshxZoom"));
+    }
+
+    // guest 顶部留白带的拖动：宿主页面的 chrome-init.js 收不到落在 guest 上的鼠标
+    let drag_src = include_str!("../../assets/guest-drag.js");
+    unsafe {
+        let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(drag_src),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            true,
+        );
+        ucc.addUserScript(&script);
     }
 
     // guest 内的探针
@@ -332,41 +487,91 @@ fn add_to_main(view: &WKWebView, rect: Rect) {
         let _: () = msg_send![&*main, addSubview: &**view];
         let _: () = msg_send![&*view, setFrame: frame];
     }
-    apply_visibility(&view, rect.visible, false);
+    let overlay = STATE.with(|s| s.borrow().overlay);
+    place(&main, view, rect, overlay);
 }
 
-/// 可见性只影响「绘制」，不影响布局：插件的准备期会把自己那块 div 设成
-/// opacity:0，若照此把 WKWebView `setHidden:YES`，WebKit 会挂起它的布局与
-/// 定时器——官网首页的 React 水合就停在那里，账号行永远长不出来，首屏必然
-/// 认不出（只能靠重载救回）。所以正常尺寸下用 alphaValue=0 隐藏绘制，
-/// 只有退化到 0×0 时才真正 setHidden。
-fn apply_visibility(view: &WKWebView, visible: bool, degenerate: bool) {
-    unsafe {
-        let hidden = degenerate;
-        let _: () = msg_send![view, setHidden: hidden];
-        let alpha: f64 = if visible || degenerate { 1.0 } else { 0.0 };
-        let _: () = msg_send![view, setAlphaValue: alpha];
+/// 不可见时必须「挪出窗外」，只靠 alpha=0 不够。
+///
+/// AppKit 的命中测试**不看 alpha**：一块 alpha=0 的视图照样吃掉它覆盖区域里的
+/// 所有点击。插件进设置面板时把官网浮层设成不可见，尺寸却回退成整个视口
+/// （`client.js` 里 `inSettings` 时 `rect` 的默认值），于是满窗口的透明视图把
+/// 每一次点击都截住——弹框关不掉、按钮全无反应，而主线程完全空闲（实测
+/// `sample` 全停在 `nextEventMatchingMask`，无死循环、无模态会话）。
+///
+/// 也不能改用 `setHidden:YES`：插件的准备期本来就把自己那块 div 设成
+/// opacity:0，真隐藏会让 WebKit 挂起布局与定时器，官网首页的 React 水合停在
+/// 那里，账号行永远长不出来（只能靠重载救回）。所以绘制用 alpha=0、位置挪出
+/// 窗口——窗口外的视图不在命中链上，而 WebKit 仍按「可见」对待它。
+fn place(main: &WKWebView, view: &WKWebView, rect: Rect, overlay: Option<Rect>) {
+    let degenerate = rect.w <= 0.0 || rect.h <= 0.0;
+    // 让位：页面上画着和自己重叠的浮层（设置对话框、弹出菜单）。原生子视图
+    // 永远盖在页面之上，让位是唯一能让对话框完整显示的办法。
+    let yielded = !degenerate && rect.visible && overlay.is_some_and(|o| overlaps(&rect, &o));
+    let visible = rect.visible && !yielded;
+
+    // 只在状态切换时打一行，方便从日志核对（含让位）
+    thread_local! {
+        static LAST: std::cell::Cell<Option<(bool, bool, bool)>> = const { std::cell::Cell::new(None) };
     }
+    let now = Some((rect.visible, degenerate, yielded));
+    if LAST.with(|l| l.get()) != now {
+        LAST.with(|l| l.set(now));
+        eprintln!(
+            "[dsh-x] guest 显隐 visible={} degenerate={degenerate} yielded={yielded} rect={}x{}@{},{}",
+            rect.visible, rect.w as i64, rect.h as i64, rect.x as i64, rect.y as i64
+        );
+    }
+
+    unsafe {
+        let _: () = msg_send![view, setHidden: degenerate];
+        // alpha 只跟「插件说是可见吗」走：让位是挪位置，不是变透明，
+        // 免得 WebKit 把它当不可见而挂起布局/定时器。
+        let alpha: f64 = if rect.visible || degenerate { 1.0 } else { 0.0 };
+        let _: () = msg_send![view, setAlphaValue: alpha];
+
+        // 位置每回都按当前状态重算。早先只在「不可见」时挪出窗外、复位却指望
+        // 下一次 rect IPC，结果浮层关掉后 guest 留在窗外：聊天区变成一片白底
+        // （页面自己的背景），而日志里一切正常——yielded 已回到 false。
+        if !degenerate {
+            let mut frame = to_view_rect(main, rect);
+            if !visible {
+                frame.origin.x = OFF_WINDOW_X;
+            }
+            let _: () = msg_send![view, setFrame: frame];
+        }
+    }
+}
+
+/// 两个矩形是否有实质重叠（纯贴边不算）。
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    let x = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let y = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    x > 1.0 && y > 1.0
 }
 
 fn update_rect(lease: &str, rect: Rect) {
     if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
         eprintln!("[gte] rect lease={lease} {}x{} at {},{ }", rect.w, rect.h, rect.x, rect.y);
     }
-    let view = STATE.with(|s| s.borrow().guests.get(lease).map(|g| g.view.clone()));
-    let Some(view) = view else { return };
     let main = STATE.with(|s| s.borrow().main.clone());
     let Some(main) = main else { return };
-    // 退化尺寸（0×0）只隐藏、不缩放：页面把浮层收起来时若真把 WKWebView 缩成 0，
-    // innerWidth 会归零，官网按几何校验账号行的逻辑全部失败，插件就报「识别失败」。
-    let degenerate = rect.w <= 0.0 || rect.h <= 0.0;
-    if !degenerate {
-        let frame = to_view_rect(&main, rect);
-        unsafe {
-            let _: () = msg_send![&*view, setFrame: frame];
+    let (view, overlay) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let overlay = st.overlay;
+        match st.guests.get_mut(lease) {
+            Some(g) => {
+                g.rect = rect;
+                (Some(g.view.clone()), overlay)
+            }
+            None => (None, overlay),
         }
-    }
-    apply_visibility(&view, rect.visible, degenerate);
+    });
+    let Some(view) = view else { return };
+    // frame 由 place() 统一算：退化尺寸（0×0）时它只隐藏、不缩放——页面把浮层
+    // 收起来时若真把 WKWebView 缩成 0，innerWidth 会归零，官网按几何校验账号行
+    // 的逻辑全部失败，插件就报「识别失败」。
+    place(&main, &view, rect, overlay);
 }
 
 fn detach_guest(lease: &str) {

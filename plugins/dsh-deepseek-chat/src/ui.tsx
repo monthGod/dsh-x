@@ -492,26 +492,37 @@ export function DshChatChatPanel({ bridge }: PropsRuntime<'main'> & DshChatBridg
     const element = anchor.current
     if (element === null) return
     bridge.attachViewport(element)
+    // 测量要读布局，而 MutationObserver 是同步回调：拖一次侧边栏会连着改十几层
+    // 祖先的 class/style，逐次 getBoundingClientRect 就是逐次强制重排。所以只把
+    // 观察者触发的路径合并到一帧里；首次仍同步量，避免 guest 晚一帧才定位。
+    // 值没变时 updateViewport 在 client.ts 里会自己丢弃，不会引起额外渲染。
+    let frame = 0
     const measure = () => {
       const rect = element.getBoundingClientRect()
       bridge.updateViewport({ left: rect.left, top: rect.top, width: rect.width, height: rect.height,
         borderRadius: readSurfaceBorderRadius(element), inert: element.closest('[inert]') !== null })
     }
-    const observer = new ResizeObserver(measure)
+    const schedule = () => {
+      if (frame) return
+      frame = window.requestAnimationFrame(() => { frame = 0; measure() })
+    }
+    const observer = new ResizeObserver(schedule)
     observer.observe(element)
-    const shapeObserver = new MutationObserver(measure)
+    const shapeObserver = new MutationObserver(schedule)
     // Watch only the main slot's own ancestor chain; never the guest subtree.
     let parent=element.parentElement
     for(let depth=0;parent && depth<12;depth++,parent=parent.parentElement) {
       observer.observe(parent)
       shapeObserver.observe(parent,{attributes:true,attributeFilter:['class','style','inert','data-platform','data-windows-titlebar','data-fullscreen','data-sidebar-collapsed']})
     }
-    window.addEventListener('resize', measure)
+    window.addEventListener('resize', schedule)
     measure()
     return () => {
+      if (frame) window.cancelAnimationFrame(frame)
+      frame = 0
       observer.disconnect()
       shapeObserver.disconnect()
-      window.removeEventListener('resize', measure)
+      window.removeEventListener('resize', schedule)
       bridge.attachViewport(null)
       bridge.updateViewport(null)
     }

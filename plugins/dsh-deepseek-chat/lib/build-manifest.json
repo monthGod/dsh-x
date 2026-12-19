@@ -32,7 +32,7 @@
     "src/sidebar-adapter.ts": "2f7d5136a1f2aa732b3a9b767f7a040bff4322dbdda8fa5509ded547a7eceb94",
     "src/styles.ts": "f0f3107b1871490c720f5589bbce42bd6754cb697776cf689d7af652d19126c9",
     "src/surface-clip.ts": "8a8cd5bb5de919390c6f167a64906b37a8bdad33edb8a47fc77aca52070ca7f5",
-    "src/ui.tsx": "ff3630e2892c901cd8969151cf3b287aafd1f443fa9d8b31a20a5218a7a2c78b",
+    "src/ui.tsx": "429d262e2a9a9a3eac2dab7aa23283a4b3e6b7a666e02745da27613b1ead4af3",
     "src/web-surface.tsx": "d11b59859f095ed2015bf2c1ed612c6a52b1335e75cd87ac06e2d6282e76d451",
     "src/website-bootstrap.ts": "283057516c6e57937f34a552cc259b63dfd858742079f4cb25653bddca66a2db",
     "src/website-composer-focus.ts": "f3e95d19d91ff61ae28273751df832ec570d47763430eb685f35989ffbe45c94",
@@ -55,7 +55,7 @@
     "tsconfig.json": "1ad0b3b39537564a180dc7f4084ceb3098b567f509320c77d71bc37aaf4f1879"
   },
   "artifacts": {
-    "lib/client.js": "adccc06fda83190d9b0df153eea6cb6b12c0bdc41c823ac3f4d3b504504b9b65",
+    "lib/client.js": "638b8b00f7f5ea870352d96a05543c4a7ef3728c3bda09324abd4213a6e9a084",
     "lib/index.js": "0644e55eae8513ffa9410fc9c62d6441eaae828a79b812e498b38428c6975b7a",
     "lib/types/authorization.d.ts": "130649eed3635e75c3f50c13de93c52440a27f1b88136ab2297552570c013d49",
     "lib/types/client.d.ts": "a79702d5d86c75e81f1e954b3e9f4a562a6b3082d68d798d6a1b37bd41b908a7",

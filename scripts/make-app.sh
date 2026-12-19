@@ -5,12 +5,11 @@
 #
 # 可执行文件名带空格（= 活动监视器里的进程名），引用时记得加引号。
 #
-# 默认**不**内置任何插件：插件归 dsh 自己管（dsh plugin install）。
-# 加 --embed 才会把 plugins/dsh-deepseek-chat 塞进 Resources/embed/，由
-# src/embed.rs 在启动时「profile 里没装才装」——那条路已实测可用，但插件本身
-# 现在先下线，别默认带上。
+# 默认**内置** plugins/dsh-deepseek-chat（fork）：包内这份是权威副本，启动时由
+# src/runtime/embed.rs 按内容指纹装进 profile；profile 里已有同一份就一个字节
+# 都不动，已有更新版本则保留用户的。想回到"插件归 dsh 自己管"的形态用 --no-embed。
 #
-# 用法: ./scripts/make-app.sh [--skip-build] [--embed]
+# 用法: ./scripts/make-app.sh [--skip-build] [--embed|--no-embed]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -20,11 +19,12 @@ BIN="$ROOT/target/release/dsh-x"
 PLUGIN_SRC="$ROOT/plugins/dsh-deepseek-chat"
 
 SKIP_BUILD=0
-EMBED=0   # 默认不内置任何插件：插件由用户在 dsh 里自己装
+EMBED=1   # 默认内置 fork 插件：包内这份即权威副本
 for arg in "$@"; do
   case "$arg" in
     --skip-build) SKIP_BUILD=1 ;;
     --embed)      EMBED=1 ;;
+    --no-embed)   EMBED=0 ;;
     *) echo "未知参数: $arg" >&2; exit 2 ;;
   esac
 done
