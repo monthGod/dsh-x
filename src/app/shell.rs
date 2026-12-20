@@ -184,6 +184,12 @@ impl App {
         // dsh 没在跑（崩溃、或被杀）才重拉；否则直接重放上次的带 token 的 URL
         if dsh::probe(&self.base()) != dsh::Probe::Http {
             self.show_loading();
+            // 上一次启动还没结束（还在等 3380 起来）就别再拉一个：
+            // 两个抢端口反而两个都起不来（见 supervisor.rs 的 IN_FLIGHT）
+            if supervisor::busy() {
+                eprintln!("[dsh-x] wake: 启动还在进行，等它，不再重复拉起");
+                return;
+            }
             eprintln!("[dsh-x] wake: dsh 不在，重新拉起");
             supervisor::start(
                 self.cfg.port,

@@ -479,7 +479,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if crate::platform::mac::take_pending_menu() {
                         let p2 = proxy.clone();
                         std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            std::thread::sleep(std::time::Duration::from_millis(60));
                             let _ = p2.send_event(UserEvent::TrayMenu);
                         });
                     }

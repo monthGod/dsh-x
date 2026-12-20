@@ -30,6 +30,35 @@ const KILL_GRACE: Duration = Duration::from_millis(1500);
 static PGID: AtomicI32 = AtomicI32::new(0);
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
+/// 一次启动尝试是否正在跑。`wake`（点 Dock / 托盘）和健康检查都会调
+/// `start()`；没有这道闸时，发现 dsh 还没监听就连着 spawn 第二个，两个抢
+/// 同一个端口 → `EADDRINUSE` → `webserver`（required）激活失败 → 两个都挂。
+/// 2026-12-20 的 `startup failed: 2 required plugins did not activate` 就是它。
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// 现在有启动尝试在跑吗？（给 `wake` 用：只显示加载态，别再拉一次）
+pub fn busy() -> bool {
+    IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// 进得去才拿到闸；`Drop` 保证任何返回路径（含 panic 栈展开）都会放开。
+struct InFlight;
+
+impl InFlight {
+    fn enter() -> Option<Self> {
+        IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| InFlight)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
 /// 当前 dsh 进程组 id（0 = 没有我们拉起的 dsh）
 pub fn pgid() -> i32 {
     PGID.load(Ordering::SeqCst)
@@ -80,6 +109,15 @@ fn run(
     host: Option<&str>,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> Result<(), Failure> {
+    // 同一时刻只允许一次启动尝试：并发的第二个发现端口还没通，会去 spawn
+    // 第二个 dsh，两个抢同一个端口。
+    let _inflight = match InFlight::enter() {
+        Some(g) => g,
+        None => {
+            eprintln!("[dsh-x] 已有一次启动在跑，跳过这次重复的 start()");
+            return Ok(());
+        }
+    };
     // 1. 探测端口
     let first = dsh::probe(base);
     status(proxy, format!("probe {base} -> {first:?}"));
