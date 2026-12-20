@@ -1,7 +1,7 @@
 // 注入到「官网 guest」（chat.deepseek.com 那个 WKWebView）里的探针：
 // 只把状态回传，不碰页面内容。主页面侧的桥见 guest-bridge.js。
 //
-// 这里用 dsh-x 自己的文档生命周期语义（document-start / dom-ready / load / …），
+// 这里用 DSH X 自己的文档生命周期语义（document-start / dom-ready / load / …），
 // 不再复刻 Electron 的 did-* 事件名：插件只关心「发生了什么」，不关心宿主是谁。
 (function () {
   'use strict';

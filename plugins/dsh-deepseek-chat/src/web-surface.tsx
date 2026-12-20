@@ -67,7 +67,7 @@ interface WebsiteWebview extends HTMLElement {
 }
 
 /**
- * 宿主无关的文档生命周期语义。dsh-x 壳直接给出这些（onDocumentEvent）；
+ * 宿主无关的文档生命周期语义。DSH X 壳直接给出这些（onDocumentEvent）；
  * Electron 桌面壳给的是 <webview> 的 did-* DOM 事件，由下方映射表归一。
  * 插件只依赖这里的语义，不依赖任何一种宿主的时序细节。
  */
@@ -85,7 +85,7 @@ export interface DshxDocumentEvent {
   readonly message?: string
 }
 
-/** 语义事件能力是 dsh-x 壳的可选扩展；Electron 桌面壳没有，插件按可用性退化。 */
+/** 语义事件能力是 DSH X 壳的可选扩展；Electron 桌面壳没有，插件按可用性退化。 */
 export interface DshxDocumentBridge extends DesktopBrowserBridge {
   onDocumentEvent?(lease: DesktopBrowserReservation['lease'], listener: (event: DshxDocumentEvent) => void): () => void
 }
@@ -635,7 +635,7 @@ export function DshChatWebSurface({ bridge, nativeBrowser }: PropsRuntime<'shell
     }
     injectShortcut.current = injectShortcuts
     events.signal.addEventListener('abort', () => { injectShortcut.current = null }, { once: true })
-    // 文档生命周期。dsh-x 壳通过 onDocumentEvent 给出语义事件；真正的 Electron
+    // 文档生命周期。DSH X 壳通过 onDocumentEvent 给出语义事件；真正的 Electron
     // 桌面壳仍然给出 <webview> 的 did-* DOM 事件。两条来源在这里归一成同一组
     // 语义，插件不再依赖某一种宿主的时序。
     const handleDocumentEvent = (event: DshxDocumentEvent) => {

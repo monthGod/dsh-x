@@ -1,8 +1,5 @@
 # DSH X
 
-> 内部 crate 名 `dshx`，产品名 `DSH X`。旧名 `dsh-x` 只作为历史记录出现在
-> `docs/rust-shell-plan.md`（已标注历史稿）与迁移说明里（方向见 §8 的两条教训）。
-
 把 DeepSeek Harness（DSH）的 Web GUI 包成一台 Mac 上的原生桌面 App：**Rust + 系统自带的
 WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
 
@@ -23,7 +20,7 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
 | 不做 | 原因 |
 |---|---|
 | 自带浏览器内核（Electron / CEF） | 主进程 + 渲染进程常驻 200MB+，隐藏时渲染进程还在。`last/` 是旧的 Electron 实现，留着对照。 |
-| 重建 WebView 来省内存 | 每次重建泄漏一整个 WebContent 进程（唤醒后 2 个并存、旧的 256MB 不回收）。见 `docs/rust-shell-plan.md` §3.3。 |
+| 重建 WebView 来省内存 | 每次重建泄漏一整个 WebContent 进程（唤醒后 2 个并存、旧的 256MB 不回收）。 |
 | 用 Swift / SwiftUI | 目标不是「原生体验」，是「最少常驻内存 + 最少依赖」。objc2 直接调 AppKit/WebKit，不需要 Swift 运行时和 Xcode 工程。 |
 | 定时停 dsh 服务器 | 只有两态：App 活着 → dsh 活着；App 退出 → dsh 跟着走。不需要远程时直接退出 App。 |
 | 运行时依赖第三方 | 运行时只用 macOS 系统框架；Cargo 依赖只有 wry/tao/muda/objc2/serde_json/ruzstd 这些必需件，无 tokio、无 async 运行时、无 HTTP 库。 |
@@ -129,7 +126,7 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
   没有「定时停服务器」——不需要远程时直接退出 App。
 - **「桌面壳」是注入出来的**：官方 UI 靠 `document.documentElement.dataset.platform === 'darwin'`
   判断自己在桌面壳里。WebView 里没有 Electron，所以壳在页面加载前注入
-  `data-platform="darwin"`（延后到布局挂载后，见 `docs/rust-shell-plan.md` 的「属性打早了起不来」）、
+  `data-platform="darwin"`（延后到布局挂载后：属性打早了页面起不来）、
   `assets/desktop-next-window-controls.css`（逐字取自 NEXT 2.0.28 的 `installWindowStyles()`），
   以及留白带上的 `mousedown → dshx:drag` / 双击 `→ dshx:zoom`（`WKWebView` 不认
   `-webkit-app-region`，只能 IPC 回 Rust 调 `drag_window()`）。
@@ -157,12 +154,6 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
 | `~/.dsh/profiles/web/cordis.patch.yml` | **用户 / dsh UI** | 插件配置（含 `ui-cua` 的 helper 路径） | 可以手改；壳**不写**它 |
 | `~/.dsh/sessions/<slug>/<session>/session.v4.jsonl.zstd` | dsh | 会话事件流（含 CUA 动作与截图 attachment 引用） | 只读；壳的浮窗靠它取「正在操作什么」 |
 | `~/.dsh/attachments/v1/objects/…` | dsh | 截图对象（按 sha256 分桶） | 只读；删了浮窗就没图 |
-
-**旧名迁移**：启动时若 `Application Support/DSH X` 不存在、而旧的
-`Application Support/dsh-x` 存在，直接 `rename` 过去（跨卷失败则递归复制后删旧），
-日志打一行「数据目录已迁移」。旧的 `~/Library/Logs/DSH X/dsh-x.log` **不迁移、不删除**，
-只是不再写入。bundle id `dev.dshx.shell` 保持不变——它是 TCC 授权与 WebView 数据的
-索引，改了会静默重置二者；这是唯一保留的旧标识。
 
 壳对 `~/.dsh` 的读只有两处：`cua/feed.rs`（找最新活跃会话、读 attachment）、
 `cua/helper.rs`（只在 `profiles/*/cordis.patch.yml` 里找 helper 路径，用来指路）。
@@ -304,19 +295,7 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 
 ## 9. 已知问题与改进清单
 
-按「用户可见 / 维护性 / 风格」排序。行号对应当前 checkout。
-
-**本轮重构已修**：端口认领改为只认 `dsh.pid`/`dsh.port` 记录（删掉命令行判定，
-`scripts/port-selftest.sh` 覆盖四条判定）；预览浮窗补 `accessibilityLabel`
-（「DSH X 预览：<应用名>」随目标更新）；「复制远程访问链接」失败时置灰 + 标题追加
-「（当前不可用）」+ 一次 `NSBeep`，3 秒恢复；CUA helper 不再 pin 并清理旧副本；
-产品名统一 `DSH X`、crate 名 `dshx`。`platform → app` / `platform → host` / `cua → app` 三处反向依赖（`drag_now`
-下沉 `platform/window.rs`、`js_str` 下沉 `support/js.rs`、诊断里的 URL 改由 `main` 传入）；
-`main.rs` 内联的 `is_local_http` 合并到 `app::shell::is_internal`；7 处硬编码数据目录收敛到
-`support/paths.rs`；`url.txt` / `dsh.pid` / `instance.pid` 改原子写（`support/fsx.rs`）；
-30+ 个环境变量收敛到 `support/env.rs`（`0`/`false`/空 = 关）；休眠不再加载占位页；
-`data_dir` 的错位注释、`set_target_name` 重复 `sync_label()`、两处多余的
-`#[allow(dead_code)]` 已清。
+只列当前仍然存在的问题，按「用户可见 / 维护性 / 风格」排序。
 
 ### P0（用户可见故障）
 
@@ -329,15 +308,13 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 | HTTP 探测两套：手写 `GET`（300ms）与 `curl -m 2` 判 401 | `host/auth.rs`（`probe` / `needs_auth`） | 只留一套；`curl` 不存在时 `needs_auth` 会静默返回 false，导致误走复用 |
 | 两份 `Config`：`Config::from_env()` 调两次，`pick_port` 跑两遍，第二份才驱动 supervisor | `main.rs` | 只读一次，把 `cfg` 移交给 `App::new` |
 | 信号处理注册两遍，后注册的覆盖前者的 `on_signal` | `main.rs`（`install_cleanup_hooks` 与 `install_exit_signal_handlers`） | 只留一处；把 atexit 与 signal 的职责写清 |
-| 可测试性差：核心逻辑（端口挑选、路径解析、`is_internal`、token 解析）都绑定真实环境；`test/probe_close.rs` 没接进 Cargo（无 `[[example]]`） | `Cargo.toml:10`（只有 `[[bin]]`）、`test/probe_close.rs:1`、`docs/rust-shell-plan.md:113` 引用的是 `examples/probe_close.rs` | 抽出纯函数（`pick_port_in(range, probe)`、`is_internal(url, host)`）+ 参数化单测；`test/` 挪到 `examples/` 或 `tests/` |
+| 核心逻辑（端口挑选、路径解析、`is_internal`）仍绑真实环境 | `main.rs`、`app/shell.rs` | 抽出纯函数 + 参数化单测；当前靠 `DSH_X_*` 自测入口与 `scripts/` 覆盖 |
 
 ### P2（风格与文档）
 
 | 问题 | 证据 | 建议 |
 |---|---|---|
-| 注释与实现漂移：「两个计时器：隐藏多久卸页面 / 隐藏多久停 dsh」，第二个已删 | `main.rs`；`docs/rust-shell-plan.md:482-483` 仍列 `DSH_X_SUSPEND_SECS` | 删掉第二项 |
 | `embed::prepare` 文档说「绝不挡住启动」，实际是主线程同步复制（窗口已建、事件循环未转） | `host/embed.rs:286` 与 `main.rs` 启动段 | 首次安装放后台线程（装完再拉起 dsh）或改注释 |
-| 方案文档的数字已与代码脱节：§12.8 表仍写 `DSH_X_PORT` 默认 18789、`DSH_X_HIBERNATE_SECS` 默认 1800 | `docs/rust-shell-plan.md` §12.8（约 480–483 行）vs `host/config.rs` | 改代码时同步文档，或让 README 作为唯一「当前值」入口 |
 | 日志由多线程 `eprintln!` 经同一 fd 写入，长行可能交错 | `main.rs:128` | 已知可接受；排障时用 `stamp()` 前缀对齐 |
 
 ---
@@ -416,7 +393,5 @@ DSH_X_EMBED_TEST=1 ./target/release/dshx       # 内置插件装没装上
 
 `cargo test` 目前只覆盖 `host/auth.rs`（token 解析/脱敏）、`cua/helper.rs`（路径选择 /
 可执行判定）、`cua/feed.rs`（帧解析/去噪）三处纯函数，共 15 个用例；
-端口认领走 `scripts/port-selftest.sh` 的进程级自测（真实 `nc` 监听 + 临时 HOME）。GUI 行为靠 `DSH_X_*` 自检入口 +
-`scripts/` 下的压测脚本人工验证。§9 P1 最后一条列了可抽出来单测的核心逻辑。
-
-更细的实测数据与踩坑记录见 [`docs/rust-shell-plan.md`](docs/rust-shell-plan.md)。
+端口认领走 `scripts/port-selftest.sh` 的进程级自测（真实 `nc` 监听 + 临时 HOME）。
+GUI 行为靠 `DSH_X_*` 自检入口与 `scripts/` 下的压测脚本人工验证。

@@ -210,10 +210,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     init_logging();
 
-    // 一次性把 `Application Support/dsh-x` 迁到 `Application Support/DSH X`。
-    // 必须在任何 `paths::data_dir()` 读写之前（Config::from_env 就会读）。
-    crate::support::paths::migrate_legacy_data_dir();
-
     // CUA helper：清掉早期 pin 路径留下的副本，再把当前状态写进日志
     // （「系统权限」页/诊断读的是同一份 `helper::status()`）。
     cua::helper::cleanup_legacy_pin();
@@ -478,10 +474,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 UserEvent::Failed(f) => {
-                    shell.ui = app::Ui::Error(Failure {
-                        code: f.code,
-                        detail: f.detail.clone(),
-                    });
                     shell.show_error(f);
                 }
                 UserEvent::Status(s) => eprintln!("[DSH X] {s}"),

@@ -8,8 +8,8 @@
     if (!document.getElementById('dshx-chrome')) {
       var style = document.createElement('style');
       style.id = 'dshx-chrome';
-      style.dataset.plugin = 'dsh-x/window-controls';
-      style.dataset.pluginCss = 'dsh-x/desktop-next-window-controls';
+      style.dataset.plugin = 'dshx/window-controls';
+      style.dataset.pluginCss = 'dshx/desktop-next-window-controls';
       style.textContent = CSS;
       (document.head || root).appendChild(style);
     }

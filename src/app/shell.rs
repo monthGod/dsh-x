@@ -1,6 +1,6 @@
 //! 窗口与生命周期中枢：三态 UI、导航策略、隐藏/休眠、重试。
 //!
-//! 关键约束（P0 实测得出，见 docs/rust-shell-plan.md §3.3）：
+//! 关键约束（P0 实测得出）：
 //!   - **永不重建 webview**：重建必泄漏一个 WebContent 进程（旧进程永不回收）。
 //!   - 释放页面内存只有两条路：`about:blank` 卸页面（3–5 分钟后回收）+ 停 dsh 进程组。
 //!   - 强调不存在的 selector 会 SIGABRT，任何 objc 调用前先 respondsToSelector。
@@ -18,11 +18,10 @@ use crate::{app::tray, host::{auth, supervisor}, UserEvent};
 
 /// 三态：加载中 / 已就绪（显示 dsh 页面）/ 出错
 #[derive(Debug)]
-#[allow(dead_code)] // Error 里保留 Failure 供日志/调试观察
 pub enum Ui {
     Loading,
     Ready,
-    Error(Failure),
+    Error,
 }
 
 pub struct App {
@@ -76,7 +75,7 @@ impl App {
         eprintln!("[DSH X] error {} -> {}", f.code.as_str(), f.detail);
         let html = pages::error_page(&f);
         let _ = self.webview.load_html(&html);
-        self.ui = Ui::Error(f);
+        self.ui = Ui::Error;
     }
 
     // ---------- 导航 ----------

@@ -48,7 +48,7 @@ src/
   support/               横切工具，不含业务
     errors.rs            错误码与中文文案
     metrics.rs           内存度量（验收用）
-    paths.rs             数据目录 / 日志 / 锁文件路径（唯一硬编码处；含旧数据目录一次性迁移）
+    paths.rs             数据目录 / 日志 / 锁文件路径（唯一硬编码处）
     env.rs               DSH_X_* 读取与真假判定（0/false/空 = 关）
     fsx.rs               atomic_write（同目录 tmp + rename + chmod）
     js.rs                JS 字符串字面量转义

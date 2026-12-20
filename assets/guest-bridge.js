@@ -41,7 +41,7 @@
   // ---------- 元素登记 ----------
   var byLease = new Map();
 
-  // 文档生命周期：dsh-x 自己的语义事件（不是 Electron 的 did-*）。
+  // 文档生命周期：DSH X 自己的语义事件（不是 Electron 的 did-*）。
   // 插件订阅 onDocumentEvent(lease, fn) 拿到 {type, url, title, ...}。
   var documentListeners = new Map();
 
