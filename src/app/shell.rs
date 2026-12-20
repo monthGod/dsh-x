@@ -419,3 +419,23 @@ pub fn hide_titlebar(window: &Window) {
         eprintln!("[DSH X] 标题栏已隐藏（保留红绿灯）");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::is_internal;
+
+    #[test]
+    fn classifies_internal_urls() {
+        assert!(is_internal("http://127.0.0.1:3380/", None));
+        assert!(is_internal("http://localhost:3380/", None));
+        assert!(is_internal("http://[::1]:3380/", None));
+        assert!(is_internal("http://10.0.89.102:3380/", Some("10.0.89.102")));
+        assert!(is_internal("https://10.0.89.102:3380/", Some("10.0.89.102")));
+        assert!(is_internal("about:blank", None));
+        assert!(is_internal("data:text/html,x", None));
+        assert!(is_internal("blob:http://127.0.0.1/x", None));
+        assert!(!is_internal("https://example.com/", None));
+        assert!(!is_internal("http://10.0.89.103:3380/", Some("10.0.89.102")));
+        assert!(!is_internal("https://deepseek.com/", None));
+    }
+}

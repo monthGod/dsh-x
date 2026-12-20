@@ -281,8 +281,9 @@ pub fn run_self_test(target: &str) -> ! {
     std::process::exit(0);
 }
 
-/// 启动时调用：装完 / 已装 / 失败都只打一行日志，绝不挡住启动。
-/// 返回给 `supervisor` 用的 profile 名（当前固定 web）。
+/// 启动时调用：装完 / 已装 / 失败都只打一行日志，不影响后续启动。
+/// 注意首次安装是**主线程同步复制**（窗口已建、事件循环未转），复制期间会短暂
+/// 阻塞；只发生在升级换插件版本那次。返回给 `supervisor` 用的 profile 名（当前固定 web）。
 pub fn prepare(profile: &str) -> Option<String> {
     if embed_dir().is_none() {
         return None;

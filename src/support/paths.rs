@@ -2,7 +2,7 @@
 //!
 //! 全部集中在这里，别处不许再拼路径。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 数据目录名（产品名）
 const DIR_NAME: &str = "DSH X";
@@ -13,9 +13,12 @@ const DIR_NAME: &str = "DSH X";
 /// 此时写文件本来也不会成功）。
 pub fn data_dir() -> PathBuf {
     let home = std::env::var_os("HOME").unwrap_or_default();
-    PathBuf::from(home)
-        .join("Library/Application Support")
-        .join(DIR_NAME)
+    data_dir_in(Path::new(&home))
+}
+
+/// `data_dir` 的纯函数部分：给定 home，拼出固定层级（便于单测）。
+fn data_dir_in(home: &Path) -> PathBuf {
+    home.join("Library/Application Support").join(DIR_NAME)
 }
 
 /// 数据目录下的具名路径。
@@ -62,4 +65,19 @@ pub fn log_file() -> Option<PathBuf> {
 /// 轮转后的旧日志（只保留一份）
 pub fn log_rotated() -> Option<PathBuf> {
     Some(log_dir()?.join("DSH X.log.1"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_is_fixed_under_home() {
+        let home = Path::new("/tmp/example-home");
+        assert_eq!(
+            data_dir_in(home),
+            home.join("Library/Application Support").join("DSH X")
+        );
+        assert!(data_dir_in(home).ends_with("Application Support/DSH X"));
+    }
 }

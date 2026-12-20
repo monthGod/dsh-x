@@ -275,7 +275,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _menu = menu::install()?;
     let tray = tray::Tray::install();
 
-    let mut shell = App::new(window, webview, Config::from_env(), tray);
+    let mut shell = App::new(window, webview, cfg, tray);
 
     // CUA 预览浮窗：纯 AppKit（NSVisualEffectView + NSTextField），不起第二个 webview，
     // 因此没有额外的 WebContent 进程。数据来自会话日志 + attachment，不碰 TCC。
@@ -392,7 +392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // 环境变量开头的默认值：DSH_X_DEVTOOLS / DSH_X_DEV 给了就先生效，
         // 之后仍可用「工具 → 开发者」随时勾掉。
-        if cfg.devtools || crate::support::env::flag("DSH_X_DEV") {
+        if shell.cfg.devtools || crate::support::env::flag("DSH_X_DEV") {
             platform::devtools::set_enabled(true);
             menu::set_dev_checked(true);
         }
@@ -811,27 +811,14 @@ fn begin_activity() {
 
 // ---------------------------------------------------------------- 兜底清理
 
-/// ⌘Q 走的是 NSApp terminate，可能绕过 EventLoop；用 atexit + 信号兜住
+/// ⌘Q 走的是 NSApp terminate，可能绕过 EventLoop；用 atexit 兜住。
+/// 信号（Ctrl-C / kill）统一由 `install_exit_signal_handlers` 注册，这里不重复，
+/// 否则后注册的会覆盖前者。
 fn install_cleanup_hooks() {
     extern "C" fn at_exit() {
         supervisor::kill_group();
     }
-    extern "C" fn on_signal(sig: libc::c_int) {
-        // 信号上下文里只做 async-signal-safe 的事：给 dsh 进程组发 SIGTERM，
-        // 然后恢复默认处理并重新抛出，让本进程照常退出。
-        let pgid = supervisor::pgid();
-        unsafe {
-            if pgid > 0 {
-                libc::kill(-pgid, libc::SIGTERM);
-            }
-            libc::signal(sig, libc::SIG_DFL);
-            libc::raise(sig);
-        }
-    }
     unsafe {
         libc::atexit(at_exit);
-        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGHUP, on_signal as *const () as libc::sighandler_t);
     }
 }

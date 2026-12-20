@@ -167,7 +167,7 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
    `DSH_X_PREVIEW_DUMP` 命中就只打印结果后退出，不开窗口。用来在无 GUI 环境验证逻辑。
 2. **日志接管**：`init_logging()` 打开 `~/Library/Logs/DSH X/DSH X.log`，2MB 轮转，然后
    `dup2` 到 stdout/stderr —— 之后所有 `eprintln!`（包括 dsh 子进程的转发）都落盘。
-3. **读配置**：`Config::from_env()` → 端口、host、bin、休眠秒数、健康间隔、各种开关（§10）。
+3. **读配置**：`Config::from_env()` → 端口、host、bin、休眠秒数、健康间隔、各种开关（§9）。
    bin 认 `DSH_X_BIN`，旧名 `DSH_BIN` 仍兼容。
 4. **单实例**：`data_dir/instance.lock` 上 `flock(LOCK_EX|LOCK_NB)`。拿不到锁 →
    `NSRunningApplication activateWithOptions:` 把已有实例叫到前面 → **本进程静默退出**。
@@ -184,7 +184,7 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
    - 先 `embed::prepare("web")` 把包内插件同步进 profile（失败只打日志，不挡启动）；
    - `supervisor::start(port, base, bin, host)`：
      - 探测端口：**Refused** → spawn；**非 HTTP** → 报 `port_busy_non_http`；**HTTP** →
-       - `needs_auth`（curl 拿到 401）→ 认领本 App 遗留 dsh 杀掉重拉，否则报
+       - `needs_auth`（无 token 请求拿到 401）→ 认领本 App 遗留 dsh 杀掉重拉，否则报
          `auth_required`（提示先结束那个 dsh：它的 token 只在它启动时打到 stdout，拿不到）；
        - 不需要认证 → **复用**（`UserEvent::Reusing`），直接导航，不 spawn。
    - spawn 命令行：`dsh web --no-open --port <P>`；设了 `DSH_X_HOST` 时补
@@ -293,33 +293,7 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 
 ---
 
-## 9. 已知问题与改进清单
-
-只列当前仍然存在的问题，按「用户可见 / 维护性 / 风格」排序。
-
-### P0（用户可见故障）
-
-（无）
-
-### P1（维护性，易出错）
-
-| 问题 | 证据 | 建议 |
-|---|---|---|
-| HTTP 探测两套：手写 `GET`（300ms）与 `curl -m 2` 判 401 | `host/auth.rs`（`probe` / `needs_auth`） | 只留一套；`curl` 不存在时 `needs_auth` 会静默返回 false，导致误走复用 |
-| 两份 `Config`：`Config::from_env()` 调两次，`pick_port` 跑两遍，第二份才驱动 supervisor | `main.rs` | 只读一次，把 `cfg` 移交给 `App::new` |
-| 信号处理注册两遍，后注册的覆盖前者的 `on_signal` | `main.rs`（`install_cleanup_hooks` 与 `install_exit_signal_handlers`） | 只留一处；把 atexit 与 signal 的职责写清 |
-| 核心逻辑（端口挑选、路径解析、`is_internal`）仍绑真实环境 | `main.rs`、`app/shell.rs` | 抽出纯函数 + 参数化单测；当前靠 `DSH_X_*` 自测入口与 `scripts/` 覆盖 |
-
-### P2（风格与文档）
-
-| 问题 | 证据 | 建议 |
-|---|---|---|
-| `embed::prepare` 文档说「绝不挡住启动」，实际是主线程同步复制（窗口已建、事件循环未转） | `host/embed.rs:286` 与 `main.rs` 启动段 | 首次安装放后台线程（装完再拉起 dsh）或改注释 |
-| 日志由多线程 `eprintln!` 经同一 fd 写入，长行可能交错 | `main.rs:128` | 已知可接受；排障时用 `stamp()` 前缀对齐 |
-
----
-
-## 10. 开发与排障
+## 9. 开发与排障
 
 ### 环境变量
 
@@ -391,7 +365,8 @@ DSH_X_EMBED_TEST=1 ./target/release/dshx       # 内置插件装没装上
 
 ### 测试现状
 
-`cargo test` 目前只覆盖 `host/auth.rs`（token 解析/脱敏）、`cua/helper.rs`（路径选择 /
-可执行判定）、`cua/feed.rs`（帧解析/去噪）三处纯函数，共 15 个用例；
+`cargo test` 覆盖 `support/paths.rs`（数据目录层级）、`host/auth.rs`（token、统一 HTTP
+探测）、`host/port.rs`（端口顺延）、`cua/helper.rs`（路径选择 / 可执行判定）、
+`cua/feed.rs`（帧解析/去噪）、`app/shell.rs`（内部 URL 判定）的纯函数，共 19 个用例；
 端口认领走 `scripts/port-selftest.sh` 的进程级自测（真实 `nc` 监听 + 临时 HOME）。
 GUI 行为靠 `DSH_X_*` 自检入口与 `scripts/` 下的压测脚本人工验证。

@@ -133,20 +133,27 @@ fn port_listeners(port: u16) -> Vec<i32> {
         .collect()
 }
 
+/// 纯选择逻辑：在 `preferred+1..=preferred+40` 里找第一个空闲端口。
+/// 抽出来是为了不绑真实监听也能单测（`pick_port` 只负责探测与日志）。
+fn scan_free(preferred: u16, free: impl Fn(u16) -> bool) -> Option<u16> {
+    let last = preferred.saturating_add(40);
+    (preferred.saturating_add(1)..=last).find(|&p| free(p))
+}
+
 /// 找一个空闲端口：优先用期望值，被占就顺序往上找，最后退回系统分配的临时端口。
 pub fn pick_port(preferred: u16) -> u16 {
     if is_free(preferred) {
         return preferred;
     }
-    let last = preferred.saturating_add(40);
-    for p in preferred.saturating_add(1)..=last {
-        if is_free(p) {
-            eprintln!("[DSH X] 端口 {preferred} 已被占用，改用 {p}");
-            return p;
-        }
+    if let Some(p) = scan_free(preferred, is_free) {
+        eprintln!("[DSH X] 端口 {preferred} 已被占用，改用 {p}");
+        return p;
     }
     let p = ephemeral_port();
-    eprintln!("[DSH X] 端口 {preferred}~{last} 都不可用，改用临时端口 {p}");
+    eprintln!(
+        "[DSH X] 端口 {preferred}~{} 都不可用，改用临时端口 {p}",
+        preferred.saturating_add(40)
+    );
     p
 }
 
@@ -242,4 +249,17 @@ fn spawn_listener(port: u16) -> std::process::Child {
     let _ = child.kill();
     let _ = child.wait();
     panic!("nc 没有在 3s 内监听 {port}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_at_most_forty_up() {
+        assert_eq!(scan_free(100, |_| false), None);
+        assert_eq!(scan_free(100, |p| p == 140), Some(140));
+        assert_eq!(scan_free(100, |p| p == 141), None);
+        assert_eq!(scan_free(100, |p| p > 100 && p % 7 == 0), Some(105));
+    }
 }

@@ -4,10 +4,10 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Probe {
@@ -36,49 +36,61 @@ pub fn saved_url() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 无 token 访问根路径是否被要求认证（服务端已存在但 token 拿不到）
-pub fn needs_auth(base: &str) -> bool {
-    let child = match Command::new("curl")
-        .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "2", base])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
+/// 统一的 HTTP GET 结果：连接失败、非 HTTP 应答、HTTP 状态码三态。
+enum HttpProbe {
+    Refused,
+    NonHttp,
+    Status(u16),
+}
+
+/// 唯一的一套 HTTP 探测（`probe` 与 `needs_auth` 共用）。
+/// `timeout` 同时用于连接与读写；根路径只读 64 字节，够取状态行。
+fn http_get(base: &str, timeout: Duration) -> HttpProbe {
+    let rest = base.trim_start_matches("http://");
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let Some(addr) = authority.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
+        return HttpProbe::Refused;
     };
-    let out = child.wait_with_output().ok();
-    let code = out
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    code == "401"
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+        return HttpProbe::Refused;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return HttpProbe::NonHttp;
+    }
+    let mut buf = [0u8; 64];
+    match stream.read(&mut buf) {
+        Ok(n) if n >= 5 && buf.starts_with(b"HTTP/") => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let code = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0);
+            HttpProbe::Status(code)
+        }
+        _ => HttpProbe::NonHttp,
+    }
+}
+
+/// 无 token 访问根路径是否被要求认证（服务端已存在但 token 拿不到）。
+/// 与 `probe` 走同一条 TCP/HTTP 路径，只换更宽的超时；不再依赖 curl。
+pub fn needs_auth(base: &str) -> bool {
+    matches!(http_get(base, AUTH_TIMEOUT), HttpProbe::Status(401))
 }
 
 /// 连一下端口，再发一个极简 HTTP/1.1 请求看有没有 HTTP 应答。
 pub fn probe(base: &str) -> Probe {
-    let Some(addr) = base
-        .trim_start_matches("http://")
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-    else {
-        return Probe::Refused;
-    };
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else {
-        return Probe::Refused;
-    };
-    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
-    if stream
-        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return Probe::NonHttp;
-    }
-    let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) if n >= 5 && buf.starts_with(b"HTTP/") => Probe::Http,
-        _ => Probe::NonHttp,
+    match http_get(base, PROBE_TIMEOUT) {
+        HttpProbe::Refused => Probe::Refused,
+        HttpProbe::NonHttp => Probe::NonHttp,
+        HttpProbe::Status(_) => Probe::Http,
     }
 }
 
@@ -131,5 +143,30 @@ mod tests {
         let r = redact(&url);
         assert!(r.ends_with("=\u{2026}"), "got {r}");
         assert!(!r.contains("abc123"), "token 泄漏了: {r}");
+    }
+
+    fn one_shot(status: u16) -> (String, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            // probe 与 needs_auth 各连一次，都要应答
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let resp = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn probe_and_needs_auth_share_http_path() {
+        for (code, auth) in [(200, false), (401, true), (404, false)] {
+            let (base, server) = one_shot(code);
+            assert_eq!(probe(&base), Probe::Http, "code={code}");
+            assert_eq!(needs_auth(&base), auth, "code={code}");
+            server.join().unwrap();
+        }
     }
 }
