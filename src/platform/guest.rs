@@ -476,7 +476,25 @@ fn create_guest() -> Option<Retained<WKWebView>> {
     unsafe {
         let _: () = msg_send![&*view, setAllowsBackForwardNavigationGestures: true];
     }
+    // 开发者功能开着时，新起的 guest 也要能检查
+    crate::platform::devtools::apply_if_enabled(Retained::as_ptr(&view) as *mut AnyObject);
     Some(view)
+}
+
+/// 所有活着的 WKWebView 原始指针（宿主 + 各 guest）。
+/// 开发者功能开启/关闭时逐个施加，菜单事件本来就在 UI 线程上，拿得到 STATE。
+pub fn views() -> Vec<*mut AnyObject> {
+    STATE.with(|s| {
+        let st = s.borrow();
+        let mut out: Vec<*mut AnyObject> = Vec::new();
+        if let Some(main) = st.main.as_ref() {
+            out.push(Retained::as_ptr(main) as *mut AnyObject);
+        }
+        for g in st.guests.values() {
+            out.push(Retained::as_ptr(&g.view) as *mut AnyObject);
+        }
+        out
+    })
 }
 
 fn add_to_main(view: &WKWebView, rect: Rect) {

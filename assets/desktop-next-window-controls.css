@@ -40,3 +40,8 @@ html[data-platform='darwin'] [data-plugin-bar][data-natural] [data-window-drag]:
   pointer-events: none;
   -webkit-app-region: no-drag;
 }
+
+/* 只跟邻居拉开距离：收起侧栏时它是这一排的最后一个，不需要尾巴上的空 */
+#dshx-reload:not(:last-child){
+  margin-right: 8px;
+}

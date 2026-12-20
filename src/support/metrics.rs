@@ -108,6 +108,11 @@ pub fn set_webview(ptr: *mut std::ffi::c_void) {
     WK.store(ptr, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 宿主 WKWebView 的原始指针（开发者功能要往上挂探针）
+pub fn webview() -> *mut std::ffi::c_void {
+    WK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn refresh_page_pid() {
     let cached = PAGE_PID.load(std::sync::atomic::Ordering::Relaxed);
     if cached > 0 && rss_kb(cached).is_some() {

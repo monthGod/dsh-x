@@ -265,6 +265,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 两个计时器：隐藏多久卸页面 / 隐藏多久停 dsh
     let mut hibernate_at: Option<Instant> = None;
+    // 「开发者功能」上次触发时间：辅助功能路径会重复派发，见下方的去抖
+    let mut dev_toggle_at: Option<Instant> = None;
     // 渲染进程看门狗：每 20s 摸一下页面进程
     let mut health_started = false;
     let mut watch_at = Some(Instant::now() + Duration::from_secs(20));
@@ -280,6 +282,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(pid) = metrics::page_pid_from_webview(wk) {
             eprintln!("[dsh-x] page pid={pid}");
             metrics::set_page_pid(pid);
+        }
+        // 环境变量开头的默认值：DSH_X_DEVTOOLS / DSH_X_DEV 给了就先生效，
+        // 之后仍可用「工具 → 开发者」随时勾掉。
+        if cfg.devtools || std::env::var_os("DSH_X_DEV").is_some() {
+            platform::devtools::set_enabled(true);
+            menu::set_dev_checked(true);
         }
     }
 
@@ -518,6 +526,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else if ev.id.0 == menu::COPY_REMOTE_URL {
                         menu::copy_remote_url();
+                    } else if ev.id.0 == menu::DEV_TOGGLE {
+                        // 勾选项在辅助功能（VoiceOver / AXPress）路径上会被派发两次，
+                        // 中间没有间隔；真实点击与键盘回车只来一次。400ms 内的重复
+                        // 直接丢掉，否则开关会瞬间自己抵消回原状。
+                        let now = Instant::now();
+                        if dev_toggle_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(400)) {
+                            continue;
+                        }
+                        dev_toggle_at = Some(now);
+                        let on = platform::devtools::toggle();
+                        menu::set_dev_checked(on);
+                    } else if ev.id.0 == menu::DEV_INSPECT {
+                        platform::devtools::open_inspector();
+                    } else if ev.id.0 == menu::DEV_LOG {
+                        platform::devtools::open_log();
+                    } else if ev.id.0 == menu::DEV_DIAG {
+                        platform::devtools::copy_diagnostics();
                     }
                 }
 

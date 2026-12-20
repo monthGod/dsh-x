@@ -167,27 +167,38 @@
     + '<path d="M20.5 12a8.5 8.5 0 1 1-2.49-6.01"/>'
     + '<path d="M20.6 3.9v5.2h-5.2"/></svg>';
 
+  // 两个座位：侧栏展开时贴在折叠键左边；收起后侧栏只剩 HeaderLeadingControls
+  // （data-sidebar-opener + 新建会话），此时把按钮挪到那一排末尾，功能不变。
   function ensureReloadButton() {
-    var toggle = document.querySelector('button[data-sidebar-toggle]');
-    if (toggle === null || toggle.parentElement === null) return;
+    var expanded = document.querySelector('button[data-sidebar-toggle]');
+    var opener = document.querySelector('button[data-sidebar-opener]');
+    var anchor = expanded !== null ? expanded : opener;
+    if (anchor === null || anchor.parentElement === null) return;
+    var parent = anchor.parentElement;
+    var collapsed = expanded === null;
     var mine = document.getElementById('dshx-reload');
-    if (mine !== null && mine.isConnected && mine.nextElementSibling === toggle) return;
-    if (mine !== null) mine.remove();
-    var btn = document.createElement('button');
-    btn.id = 'dshx-reload';
-    btn.type = 'button';
-    btn.className = toggle.className;   // 与折叠键完全同款（iconButton + 尺寸）
+    // 已经在正确位置就原地不动，否则 observer 会被自己的搬动再触发一轮
+    var placed = mine !== null && mine.isConnected && mine.parentElement === parent &&
+      (collapsed ? mine === parent.lastElementChild : mine.nextElementSibling === anchor);
+    if (placed) return;
+    var btn = mine;
+    if (btn === null) {
+      btn = document.createElement('button');
+      btn.id = 'dshx-reload';
+      btn.type = 'button';
+      btn.dataset.dshx = 'reload';
+      btn.innerHTML = RELOAD_ICON;
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        btn.blur();
+        post('dshx:reload');
+      });
+    }
+    btn.className = anchor.className;   // 两处座位都是同一个 iconButton 类名
     btn.setAttribute('aria-label', '刷新页面');
     btn.title = '刷新页面';
-    btn.dataset.dshx = 'reload';
-    btn.innerHTML = RELOAD_ICON;
-    btn.addEventListener('click', function (e) {
-      e.preventDefault();
-      e.stopPropagation();
-      btn.blur();
-      post('dshx:reload');
-    });
-    toggle.parentElement.insertBefore(btn, toggle);
+    parent.insertBefore(btn, collapsed ? null : anchor);
   }
 
   // 侧栏会随折叠/主题重渲染，节点被 React 摘掉后补回去。
