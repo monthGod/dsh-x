@@ -45,3 +45,25 @@ html[data-platform='darwin'] [data-plugin-bar][data-natural] [data-window-drag]:
 #dshx-reload:not(:last-child){
   margin-right: 8px;
 }
+
+/* 收起态挂在宿主 leading seat 的那一排里，按钮总在末尾，距离由左内边距给 */
+[data-shell-leading] #dshx-reload{
+  margin-right: 0;
+  margin-left: 0px;
+}
+
+/* 座位在宿主的 z-index:15，会话标题/标签条万一压在它上面就只剩图标边缘可见；
+   抬到 18，仍低于宿主给 overlay(20) 和全屏右栏(40) 留的层级。 */
+[data-shell-leading]{
+  z-index: 18;
+}
+
+/* 宿主的 --dsh-frame-leading-clearance 是给「打开侧栏 + 新建会话」两格留的
+   （darwin 收起 160、全屏 84）。我们多塞了一格 28px + 8px 间距，头部的让位
+   跟着加宽，免得会话标题/预设标签压到刷新按钮上。 */
+[data-platform="darwin"] [data-sidebar-collapsed]{
+  --dsh-frame-leading-clearance: 196px !important;
+}
+[data-platform="darwin"][data-fullscreen] [data-sidebar-collapsed]{
+  --dsh-frame-leading-clearance: 128px !important;
+}

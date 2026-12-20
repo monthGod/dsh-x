@@ -305,6 +305,10 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             if body.contains("dshx:retry") {
                 let _ = p_ipc.send_event(UserEvent::Retry);
             }
+            // 页面侧的探针（目前是刷新按钮落位后的真实矩形），调试时打到日志里。
+            else if let Some(note) = body.split("dshx:log:").nth(1) {
+                eprintln!("[dsh-x] page: {note}");
+            }
             // 顶部留白带按下 / 双击：WKWebView 不认 -webkit-app-region，只能回调原生。
             // 拖动必须在这里同步做——转成 UserEvent 之后当前事件已经没了。
             else if body.contains("dshx:drag") {

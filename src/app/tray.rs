@@ -23,7 +23,7 @@ pub struct Tray {
 impl Tray {
     pub fn install() -> Self {
         let menu = Menu::new();
-        let show_item = MenuItem::new("显示窗口", true, None);
+        let show_item = MenuItem::new("打开 DSH X", true, None);
         let quit_item = MenuItem::new("退出 DSH X", true, None);
         let _ = menu.append_items(&[&show_item, &muda::PredefinedMenuItem::separator(), &quit_item]);
 

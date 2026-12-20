@@ -169,17 +169,35 @@
 
   // 两个座位：侧栏展开时贴在折叠键左边；收起后侧栏只剩 HeaderLeadingControls
   // （data-sidebar-opener + 新建会话），此时把按钮挪到那一排末尾，功能不变。
-  function ensureReloadButton() {
-    var expanded = document.querySelector('button[data-sidebar-toggle]');
+  // 两个座位：展开时贴侧栏的「收起侧边栏」，收起时进宿主的 leading seat
+  // （[data-shell-leading]，绝对定位在 top:11 left:88，darwin 收起态才挂载）。
+  // 不能凭「第一个 data-sidebar-opener」定位：收起态里还留着一份看不见的 opener。
+  function reloadSeat() {
+    // 先认宿主的 leading seat：它只在收起态（和抽屉态）挂载，收起时那份「侧栏里的
+    // 收起按钮」虽然还在 DOM 里，但整列宽度是 0，塞进去等于没放。
+    var seat = document.querySelector('[data-shell-leading]');
+    if (seat !== null) {
+      var row = seat.querySelector('div[class*="_controls"]') || seat;
+      return { parent: row, before: null, sample: row.querySelector('button') || seat.querySelector('button'), where: 'seat' };
+    }
+    var toggle = document.querySelector('button[data-sidebar-toggle]');
+    if (toggle !== null && toggle.parentElement !== null) {
+      return { parent: toggle.parentElement, before: toggle, sample: toggle, where: 'toggle' };
+    }
     var opener = document.querySelector('button[data-sidebar-opener]');
-    var anchor = expanded !== null ? expanded : opener;
-    if (anchor === null || anchor.parentElement === null) return;
-    var parent = anchor.parentElement;
-    var collapsed = expanded === null;
+    if (opener !== null && opener.parentElement !== null) {
+      return { parent: opener.parentElement, before: null, sample: opener, where: 'opener' };
+    }
+    return null;
+  }
+
+  function ensureReloadButton() {
+    var seat = reloadSeat();
+    if (seat === null) return;
     var mine = document.getElementById('dshx-reload');
     // 已经在正确位置就原地不动，否则 observer 会被自己的搬动再触发一轮
-    var placed = mine !== null && mine.isConnected && mine.parentElement === parent &&
-      (collapsed ? mine === parent.lastElementChild : mine.nextElementSibling === anchor);
+    var placed = mine !== null && mine.isConnected && mine.parentElement === seat.parent &&
+      (seat.before === null ? mine === seat.parent.lastElementChild : mine.nextElementSibling === seat.before);
     if (placed) return;
     var btn = mine;
     if (btn === null) {
@@ -195,10 +213,16 @@
         post('dshx:reload');
       });
     }
-    btn.className = anchor.className;   // 两处座位都是同一个 iconButton 类名
+    if (seat.sample !== null && typeof seat.sample.className === 'string') {
+      btn.className = seat.sample.className;   // 座位换了就跟着换按钮样式（都是 iconButton）
+    }
     btn.setAttribute('aria-label', '刷新页面');
     btn.title = '刷新页面';
-    parent.insertBefore(btn, collapsed ? null : anchor);
+    seat.parent.insertBefore(btn, seat.before);
+    // 收起态曾把按钮塞进看不见的容器里，这里回报真实位置便于排查。
+    var rc = btn.getBoundingClientRect();
+    post('dshx:log:reload ' + (seat.where || '?') + ' rect ' + Math.round(rc.left) + ',' + Math.round(rc.top) +
+      ' ' + Math.round(rc.width) + 'x' + Math.round(rc.height) + ' in ' + window.innerWidth + 'x' + window.innerHeight);
   }
 
   // 侧栏会随折叠/主题重渲染，节点被 React 摘掉后补回去。
@@ -209,7 +233,7 @@
     reloadPending = true;
     requestAnimationFrame(function () {
       reloadPending = false;
-      try { ensureReloadButton(); } catch (e) {}
+      try { ensureReloadButton(); } catch (e) { post('dshx:log:reload error ' + e); }
     });
   }
   function watchReloadButton() {
@@ -220,6 +244,8 @@
       subtree: true
     });
   }
+  // 折叠只改 grid 与样式、不一定会动子节点，光靠 MutationObserver 会漏；补一条慢轮询兜底。
+  setInterval(function () { try { ensureReloadButton(); } catch (e) {} }, 1000);
   if (document.body !== null) watchReloadButton();
   else document.addEventListener('DOMContentLoaded', watchReloadButton, { once: true });
 
