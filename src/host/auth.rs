@@ -64,19 +64,33 @@ fn http_get(base: &str, timeout: Duration) -> HttpProbe {
     {
         return HttpProbe::NonHttp;
     }
-    let mut buf = [0u8; 64];
-    match stream.read(&mut buf) {
-        Ok(n) if n >= 5 && buf.starts_with(b"HTTP/") => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            let code = head
-                .split_whitespace()
-                .nth(1)
-                .and_then(|c| c.parse().ok())
-                .unwrap_or(0);
-            HttpProbe::Status(code)
+    // 一次 read 可能只拿到半个状态行（例如 "HTTP/1.1 40"），所以循环读到
+    // 行尾、连接关闭或读满缓冲为止；分类只看已经拿到的字节。
+    let mut buf = [0u8; 256];
+    let mut len = 0;
+    loop {
+        match stream.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                len += n;
+                if len >= buf.len() || buf[..len].windows(2).any(|w| w == b"\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
-        _ => HttpProbe::NonHttp,
     }
+    if len < 5 || !buf[..len].starts_with(b"HTTP/") {
+        return HttpProbe::NonHttp;
+    }
+    let line = String::from_utf8_lossy(&buf[..len]);
+    let status_line = line.split("\r\n").next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    HttpProbe::Status(code)
 }
 
 /// 无 token 访问根路径是否被要求认证（服务端已存在但 token 拿不到）。

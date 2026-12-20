@@ -35,6 +35,9 @@ pub struct CuaEvent {
     /// 目标进程 pid（从 `getApp`/`listApps` 结果里的 pid 学到；
     /// `appHandle` 本身是不透明句柄，后缀不是 pid）
     pub pid: Option<i32>,
+    /// 目标应用 bundle id（`getApp` 结果里带；会话切换后即使丢了
+    /// `listApps` 的 pid，也能在主线程按 bundle 找回当前进程）
+    pub bundle: Option<String>,
     /// 截图文件（模型调用过 screenshot 时才有）
     pub image: Option<PathBuf>,
     /// 截图原始像素宽高（布局用）
@@ -411,6 +414,7 @@ fn parse_line(line: &[u8], apps: &mut AppIndex) -> Option<CuaEvent> {
     let handle = params.get("appHandle").and_then(|h| h.as_str());
     let pid = handle.and_then(|h| apps.pids.get(h).copied());
     let app = handle.and_then(|h| apps.names.get(h).cloned());
+    let bundle = handle.and_then(|h| apps.bundles.get(h).cloned());
 
     // 只对「带结果的那条」取图（dispatch-start 没有 content）
     let (image, image_size) = match kind {
@@ -423,6 +427,7 @@ fn parse_line(line: &[u8], apps: &mut AppIndex) -> Option<CuaEvent> {
         method,
         app,
         pid,
+        bundle,
         image,
         image_size,
         at,
@@ -675,11 +680,12 @@ pub fn replay_last(path: &Path, limit: usize) -> Vec<CuaEvent> {
 pub fn dump(path: &Path, limit: usize) {
     for ev in replay_last(path, limit) {
         eprintln!(
-            "[cua-feed] {} {} app={:?} pid={:?} img={:?}",
+            "[cua-feed] {} {} app={:?} pid={:?} bundle={:?} img={:?}",
             ev.at,
             ev.title,
             ev.app,
             ev.pid,
+            ev.bundle,
             ev.image.as_ref().map(|p| p.display().to_string())
         );
     }
@@ -752,6 +758,21 @@ mod tests {
         assert_eq!(evs.len(), 1, "getApp/listApps 是只读查询，不该冒到浮窗");
         assert_eq!(evs[0].pid, Some(48168));
         assert_eq!(evs[0].app.as_deref(), Some("DSH X"));
+        assert_eq!(evs[0].bundle.as_deref(), Some("dev.dshx.shell"));
+    }
+
+    #[test]
+    fn bundle_survives_a_missed_list_apps() {
+        // 切换到新会话时 Feed 从末尾开始读，可能只看到 getApp、没看到之前的
+        // listApps：这时 pid 学不到，但 bundle 必须保留，主线程才能按 bundle
+        // 找当前进程，否则浮窗只会停在上一张截图。
+        let get_app = r#"{"type":"tool/ptc-dispatch","seq":1,"time":1,"data":{"name":"cua","arguments":{"method":"getApp","params":{}},"content":[{"type":"text","text":"{\"appHandle\":\"BD22:app:3\",\"name\":\"Sublime Text\",\"bundleId\":\"com.sublimetext.4\",\"running\":true}"}]}}"#;
+        let click = r#"{"type":"tool/ptc-dispatch","seq":2,"time":2,"data":{"name":"cua","arguments":{"method":"click","params":{"appHandle":"BD22:app:3","x":10,"y":20}}}}"#;
+        let evs = parse_many(&[get_app, click]);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].pid, None);
+        assert_eq!(evs[0].app.as_deref(), Some("Sublime Text"));
+        assert_eq!(evs[0].bundle.as_deref(), Some("com.sublimetext.4"));
     }
 
     #[test]

@@ -548,6 +548,9 @@ impl Preview {
     pub fn set_live(&mut self, pid: Option<i32>) {
         // 换了操作对象 = 新的一次操作：之前手动关掉的浮窗重新出现。
         if self.live_pid != pid {
+            if let Some(pid) = pid {
+                eprintln!("[DSH X] 预览实时跟随 pid={pid}");
+            }
             self.live_pid = pid;
             STATE.with(|s| {
                 let mut st = s.borrow_mut();

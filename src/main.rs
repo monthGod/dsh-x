@@ -595,11 +595,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         pv.on_event(&ev);
                         // B：切到「实时抓这个 pid 的应用画面」。
-                        // 日志里翻出来的旧事件可能指向已经退出的进程，先探活。
+                        // 日志里翻出来的旧事件可能指向已经退出的进程，先探活；
+                        // 会话切换后 pid 可能没学到，用 bundle 问 AppKit 当前进程。
                         if preview::live_enabled() {
-                            if let Some(pid) = ev.pid.filter(|p| unsafe {
-                                libc::kill(*p, 0) == 0
-                            }) {
+                            if let Some(pid) = preview_pid(&ev) {
                                 pv.set_live(Some(pid));
                             }
                         }
@@ -787,6 +786,47 @@ fn activate_existing() {
         // NSApplicationActivateIgnoringOtherApps = 1 << 1
         let _: bool = objc2::msg_send![app, activateWithOptions: 2usize];
     }
+}
+
+/// 会话切换后日志里可能只剩 `getApp`（没有早先 `listApps` 的 pid）。
+/// 按 bundle id 问 AppKit 当前进程，避免浮窗拿不到目标、停在上一张截图。
+#[cfg(target_os = "macos")]
+fn running_pid_for_bundle(bundle: &str) -> Option<i32> {
+    unsafe {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSString;
+
+        let cls = objc2::class!(NSRunningApplication);
+        let bid = NSString::from_str(bundle);
+        let apps: *mut AnyObject =
+            objc2::msg_send![cls, runningApplicationsWithBundleIdentifier: &*bid];
+        if apps.is_null() {
+            return None;
+        }
+        let count: usize = objc2::msg_send![apps, count];
+        for i in 0..count {
+            let app: *mut AnyObject = objc2::msg_send![apps, objectAtIndex: i];
+            if app.is_null() {
+                continue;
+            }
+            let pid: i32 = objc2::msg_send![app, processIdentifier];
+            if pid > 0 {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn preview_pid(ev: &cua::feed::CuaEvent) -> Option<i32> {
+    let alive = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+    // bundle 比几秒前的 pid 记录更可信：应用可能重启（新 pid）或 pid 被复用。
+    ev.bundle
+        .as_deref()
+        .and_then(running_pid_for_bundle)
+        .filter(|pid| alive(*pid))
+        .or_else(|| ev.pid.filter(|pid| alive(*pid)))
 }
 
 // ---------------------------------------------------------------- App Nap
