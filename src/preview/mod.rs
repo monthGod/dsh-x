@@ -304,6 +304,10 @@ pub struct Preview {
     frames: u64,
     /// 当前画面的宽高比，预览框跟着它变（竖窗口不再留大片黑边）
     aspect: f64,
+    /// 没有新 CUA 动作后，到这个时刻开始淡出；`None` = 不计划隐藏
+    hide_at: Option<std::time::Instant>,
+    /// 淡出已开始的时刻；动画期间由 `tick` 推 alpha
+    fade_started: Option<std::time::Instant>,
 }
 
 /// 实时流开关：默认开，`DSH_X_PREVIEW_LIVE=0` 关掉（只留截图事件流）。
@@ -314,6 +318,15 @@ pub fn live_enabled() -> bool {
 /// 实时抓帧间隔。500ms 够看清操作落点，又把 CGWindowListCreateImage 的
 /// 一位图（2x 屏约 15MB 瞬态）压到每秒两次。
 const LIVE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// 操作结束后，画面继续停留多久再开始自动淡出。截图和实时流共用：
+/// 实时流每帧只是「我们自己在抓」，不是新的 agent 动作，不能拿它续命，
+/// 否则停在同一个画面上时浮窗永远不消失。
+const HIDE_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
+/// 淡出总时长：慢到能看出是「收起」，又不至于让用户等。
+const FADE: std::time::Duration = std::time::Duration::from_millis(800);
+/// 淡出时的刷新间隔（约 60fps，够顺滑）。
+const FADE_TICK: std::time::Duration = std::time::Duration::from_millis(16);
 
 impl Preview {
     /// 把预览框挂到主窗口内容视图上。只在主线程调用。
@@ -391,6 +404,8 @@ impl Preview {
             has_image: false,
             frames: 0,
             aspect: W / H,
+            hide_at: None,
+            fade_started: None,
         })
     }
 
@@ -414,31 +429,57 @@ impl Preview {
 
     /// 截图流：一条 cua 事件进来，只有带图才换画面。
     pub fn on_event(&mut self, ev: &CuaEvent) {
-        if self.note_activity() {
+        let reopened = self.note_activity();
+        if STATE.with(|s| s.borrow().closed) {
+            self.hide_at = None;
+            return;
+        }
+        // 自动淡出之后新的动作要重新出现；用户手动点 × 的则保持关闭。
+        // 淡出进行中也算“新动作”：先把 alpha 拉回 1，再重新计时，不能让
+        // 上一轮淡出把这次操作也一起收掉。
+        if self.has_image {
+            if self.box_view.isHidden() || self.fade_started.is_some() {
+                self.reveal();
+            }
+        } else if reopened {
             self.box_view.setHidden(false);
         }
         // 实时流接管时，截图事件不再写画面：否则两边抢同一个 image_view，比例和
         // 内容会来回跳（演示回放那张图 overwrite 实时抓到的画面就是这么来的）。
         if self.live_pid.is_some() {
+            self.arm_hide();
             return;
         }
-        let Some(path) = ev.image.as_deref() else {
-            return;
-        };
-        if STATE.with(|s| s.borrow().closed) {
-            return;
+        if let Some(path) = ev.image.as_deref() {
+            if let Some(img) = load_thumb(path) {
+                self.set_image(&img);
+            }
         }
-        if let Some(img) = load_thumb(path) {
-            self.set_image(&img);
-        }
+        self.arm_hide();
     }
 
     /// 实时流（B）：直接把一帧挂上去。
     pub fn on_frame(&mut self, img: &NSImage) {
-        if STATE.with(|s| s.borrow().closed) {
+        if STATE.with(|s| s.borrow().closed) || self.fade_started.is_some() {
             return;
         }
         self.set_image(img);
+    }
+
+    /// 安排自动淡出。只由「agent 动作」触发，不能由实时流的帧触发：
+    /// 帧是我们自己每 500ms 抓的，拿它续命的话停在同一个应用上就永不隐藏。
+    fn arm_hide(&mut self) {
+        // 实时流的第一帧要等 set_live 之后才到，所以“还没画面但已经有目标”
+        // 也必须能排计时；否则第一段操作走实时流时永远没有 hide_at。
+        if STATE.with(|s| s.borrow().closed)
+            || (!self.has_image && self.live_pid.is_none())
+        {
+            self.hide_at = None;
+            return;
+        }
+        if self.fade_started.is_none() {
+            self.hide_at = Some(std::time::Instant::now() + HIDE_AFTER);
+        }
     }
 
     /// 换一帧：记比例、交给 drawRect、重贴尺寸并重提层级。
@@ -517,12 +558,21 @@ impl Preview {
                 }
             });
         }
+        // 真正的 CUA 事件带 last_seen；调试用的 DSH_X_PREVIEW_PID 没有，
+        // 它应该一直显示，不参与自动隐藏。
+        if pid.is_some() && STATE.with(|s| s.borrow().last_seen.is_some()) {
+            self.arm_hide();
+        }
     }
 
     /// 页面导航/重载之后 WebView 会重排层级，把预览框盖住或挤掉；这里只重提
     /// 层级、不动显隐（用户点过 × 的、被 AutoHide 藏起来的保持原样）。
     pub fn reassert(&mut self) {
-        if !self.has_image || STATE.with(|s| s.borrow().closed) || self.box_view.isHidden() {
+        if !self.has_image
+            || STATE.with(|s| s.borrow().closed)
+            || self.box_view.isHidden()
+            || self.fade_started.is_some()
+        {
             return;
         }
         self.reveal();
@@ -591,23 +641,84 @@ impl Preview {
                 None,
             );
         }
+        self.fade_started = None;
+        self.box_view.setAlphaValue(1.0);
         self.box_view.setHidden(false);
     }
 
     pub fn hide_now(&mut self) {
+        self.hide_at = None;
+        self.fade_started = None;
+        // 隐藏窗口后不要再抓帧：live 留着会让 next_tick 误以为还要工作。
+        self.live_pid = None;
+        STATE.with(|s| s.borrow_mut().live_pid = None);
+        self.box_view.setAlphaValue(1.0);
         self.box_view.setHidden(true);
     }
 
-    /// 交互全走 AppKit 事件，只有「实时抓某个应用」时才需要唤醒；停下或关掉
-    /// 就回 `None`，事件循环回到纯等待。
+    /// 交互全走 AppKit 事件；只有实时抓帧、淡出或等待自动隐藏时才需要唤醒，
+    /// 停下/关掉/隐藏后回 `None`，事件循环回到纯等待。
     pub fn next_tick(&self) -> Option<std::time::Instant> {
-        if self.live_pid.is_none() || STATE.with(|s| s.borrow().closed) {
+        if STATE.with(|s| s.borrow().closed) {
             return None;
         }
-        Some(std::time::Instant::now() + LIVE_EVERY)
+        // 浮窗初始是 hidden 的；实时流第一帧到达前不能因为 hidden 就不排
+        // 计时，否则「先 click、后抓帧」这条最常见的路径永远抓不到第一帧。
+        if self.box_view.isHidden() && self.live_pid.is_none() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let mut next = if self.fade_started.is_some() {
+            Some(now + FADE_TICK)
+        } else {
+            self.live_pid.map(|_| now + LIVE_EVERY)
+        };
+        if let Some(at) = self.hide_at {
+            next = Some(next.map_or(at, |t| t.min(at)));
+        }
+        next
     }
 
     pub fn tick(&mut self) {
+        if STATE.with(|s| s.borrow().closed)
+            || (self.box_view.isHidden() && self.live_pid.is_none())
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+
+        // 1) 正在淡出：每 16ms 推一次 alpha，走完就真的 hidden。
+        if let Some(start) = self.fade_started {
+            let alpha = fade_alpha(now.duration_since(start), FADE);
+            if alpha <= 0.0 {
+                self.fade_started = None;
+                self.hide_at = None;
+                self.box_view.setAlphaValue(0.0);
+                self.box_view.setHidden(true);
+                eprintln!("[DSH X] 预览已自动隐藏");
+            } else {
+                self.box_view.setAlphaValue(alpha);
+            }
+            return;
+        }
+
+        // 2) 到自动隐藏时刻：正在 hover / 拖动就顺延，别把用户正看的东西收走。
+        if let Some(at) = self.hide_at {
+            if now >= at {
+                let paused = STATE.with(|s| {
+                    let st = s.borrow();
+                    st.hovered || st.dragging
+                });
+                if paused {
+                    self.hide_at = Some(now + std::time::Duration::from_secs(1));
+                } else {
+                    self.begin_fade(now);
+                }
+                return;
+            }
+        }
+
+        // 3) 实时抓帧。
         let Some(pid) = self.live_pid else {
             return;
         };
@@ -622,22 +733,46 @@ impl Preview {
         });
         if idle {
             STATE.with(|s| s.borrow_mut().closed = false);
-            self.box_view.setHidden(false);
+            self.reveal();
         }
-        if STATE.with(|s| s.borrow().closed) {
-            return;
-        }
-        let n = self.frames + 1;
-        self.frames = n;
         // 每帧的 CGImage/NSGraphicsContext/临时 NSImage 都会 autorelease，这里在
         // 主线程 runloop 里被反复调用（没有自己的 pool），不手动收就会一路攒到
         // 几十上百 MB —— 打包后「一开就 178MB」的大头就是它。
         objc2::rc::autoreleasepool(|_pool| {
             if let Some(img) = crate::platform::live::capture(pid, self.mtm) {
+                self.frames += 1;
                 self.on_frame(&img);
             }
         });
     }
+
+    /// 操作完成：停止抓帧，alpha 1 → 0；下次有新动作时 `reveal` 会把 alpha 拉回 1。
+    fn begin_fade(&mut self, now: std::time::Instant) {
+        self.hide_at = None;
+        self.fade_started = Some(now);
+        self.live_pid = None;
+        STATE.with(|s| s.borrow_mut().live_pid = None);
+        // 一直没抓到画面（例如没有屏幕录制权限）：没有可淡出的内容，直接收掉，
+        // 不要让 next_tick 因为 hidden 而卡在半截动画上。
+        if self.box_view.isHidden() {
+            self.fade_started = None;
+            return;
+        }
+        self.box_view.setAlphaValue(1.0);
+        eprintln!(
+            "[DSH X] 预览操作结束，开始淡出（停留 {}s，已抓 {} 帧）",
+            HIDE_AFTER.as_secs(),
+            self.frames
+        );
+    }
+}
+
+/// 淡出进度对应的 alpha：0 时刻为 1，走满为 0，中间线性。
+fn fade_alpha(elapsed: std::time::Duration, total: std::time::Duration) -> f64 {
+    if total.is_zero() || elapsed >= total {
+        return 0.0;
+    }
+    1.0 - elapsed.as_secs_f64() / total.as_secs_f64()
 }
 
 /// `NSImage` 的宽高比（点为单位）。
@@ -697,4 +832,17 @@ fn load_thumb(path: &std::path::Path) -> Option<Retained<NSImage>> {
     );
     img.addRepresentation(&rep);
     Some(img)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fade_alpha_is_slow_and_finishes() {
+        assert_eq!(fade_alpha(std::time::Duration::ZERO, FADE), 1.0);
+        assert_eq!(fade_alpha(FADE, FADE), 0.0);
+        let mid = fade_alpha(FADE / 2, FADE);
+        assert!(mid > 0.45 && mid < 0.55, "mid alpha = {mid}");
+    }
 }

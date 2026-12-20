@@ -105,9 +105,11 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
 所以应用菜单和托盘菜单全部在主循环 `Event::MainEventsCleared` 里统一 `try_recv` 分派
 （`main.rs:650`）。曾经在别处再起消费线程，表现为「点托盘退出毫无反应」。
 
-**预览节奏**：实时模式每 `LIVE_EVERY = 500ms` 抓一帧（`preview/mod.rs:316`）；hover/淡出/
-跟随这些交互检查每 80ms 一轮，且只在浮窗可见时挂计时器；隐藏后计时器变 `None`，runloop
-回到纯等待，不空转（`preview/mod.rs` 的 `next_tick` / `main.rs` 的 `preview_at`）。
+**预览节奏**：实时模式每 `LIVE_EVERY = 500ms` 抓一帧（`preview/mod.rs:316`）；最后一次
+CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。计时器只在仍有
+抓帧/淡出/待隐藏任务时存在（第一段实时流还没有画面时也会先抓一帧再显示）；隐藏后
+变 `None`，runloop 回到纯等待，不空转（`preview/mod.rs` 的 `next_tick` /
+`main.rs` 的 `preview_at`）。
 抓帧路径整段包在 `autoreleasepool` 里，否则 CGImage/NSImage 会一路攒到上百 MB。
 
 **App Nap**：隐藏态定时器会被系统降频到几乎不触发，所以启动时调
@@ -220,6 +222,7 @@ attachment（`~/.dsh/attachments/**`），**不碰屏幕录制权限**；只有�
 | 描边 | 1px 白 12%，比投影轻、又不压暗画面 |
 | 名字 | 左下角胶囊（高 28pt），15pt 白字；**只在 hover 时出现**（和 × 一起） |
 | 关闭 | 右上角 20pt ×，同样只在 hover 时出现；关掉后静默 20s 或换目标会自己回来 |
+| 自动隐藏 | 最后一次 CUA 动作后 8s 开始淡出，alpha 800ms 线性到 0 后 hidden；hover/拖动时顺延，新动作会把画面拉回来 |
 | 位置 | 拖动后记住（写进 STATE，跨会话不落盘）；尺寸变化按中心锚定，不会弹回左上角 |
 | 按需抓帧 | 每帧对位图做 FNV-1a 采样摘要，内容没变就不重绘、不吃 CPU |
 | 内存 | 每帧开一个 `autoreleasepool`：不手动收的话 CGImage/NSGraphicsContext 会一路攒到 170MB+ |
@@ -367,6 +370,7 @@ DSH_X_EMBED_TEST=1 ./target/release/dshx       # 内置插件装没装上
 
 `cargo test` 覆盖 `support/paths.rs`（数据目录层级）、`host/auth.rs`（token、统一 HTTP
 探测）、`host/port.rs`（端口顺延）、`cua/helper.rs`（路径选择 / 可执行判定）、
-`cua/feed.rs`（帧解析/去噪）、`app/shell.rs`（内部 URL 判定）的纯函数，共 19 个用例；
+`cua/feed.rs`（帧解析/去噪）、`app/shell.rs`（内部 URL 判定）、`preview/mod.rs`（淡出
+曲线）的纯函数，共 20 个用例；
 端口认领走 `scripts/port-selftest.sh` 的进程级自测（真实 `nc` 监听 + 临时 HOME）。
 GUI 行为靠 `DSH_X_*` 自检入口与 `scripts/` 下的压测脚本人工验证。
