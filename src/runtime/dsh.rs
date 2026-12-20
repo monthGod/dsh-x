@@ -298,10 +298,14 @@ pub fn spawn_dsh(bin: &PathBuf, port: u16, host: Option<&str>) -> std::io::Resul
 
     let mut cmd = Command::new(bin);
     cmd.args(["web"]);
-    // CUA helper 固定路径：壳先把 helper 同步到固定目录，再用 --patch 让 dsh 用它。
-    // 走叠加层而不是改用户的 cordis.patch.yml —— 不偷偷改用户配置。
-    if let Some(patch) = crate::runtime::cua::overlay_patch() {
-        cmd.args(["--patch", &patch.display().to_string()]);
+    // 不再注入 CUA patch：patch 层会把 ui-cua 的整个 config 顶掉，
+    // 插件设置页读写都会被覆盖（「设置未保存，请重试」/ 回显为关）。
+    // 现在直接用 dsh 包里自带的 native/bin/darwin-<arch>/<hash>/DSH Computer Use.app。
+    // 需要旧行为时设 DSH_X_CUA_PATCH=1。
+    if crate::runtime::cua::patch_enabled() {
+        if let Some(patch) = crate::runtime::cua::overlay_patch() {
+            cmd.args(["--patch", &patch.display().to_string()]);
+        }
     }
     cmd.args(["--no-open", "--port", &port.to_string()]);
     // 从 Finder / LaunchServices 启动时 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，

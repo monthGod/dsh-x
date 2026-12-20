@@ -161,6 +161,11 @@ pub fn pin_helper() -> Option<PathBuf> {
 ///
 /// 走 `--patch` 而不是改用户的 `cordis.patch.yml`：升级/卸载时不留垃圾，
 /// 用户自己的配置也永远不被壳偷偷改写。
+/// 默认不注入 patch。设 `DSH_X_CUA_PATCH=1` 恢复旧行为（钉固定路径）。
+pub fn patch_enabled() -> bool {
+    std::env::var("DSH_X_CUA_PATCH").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
 pub fn overlay_patch() -> Option<PathBuf> {
     let app = pin_helper()?;
     let exec = app.join("Contents/MacOS/dsh-cua-native");
