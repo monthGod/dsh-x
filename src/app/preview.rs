@@ -45,6 +45,12 @@ struct BoxState {
     dragging: bool,
     /// 用户点过 ×：本次运行不再自动弹
     closed: bool,
+    /// 关掉浮窗时正在看的 pid：同一个应用不再自动弹，换应用才重新出现
+    closed_pid: Option<i32>,
+    /// 当前在抓的 pid（BoxState 里也留一份，鼠标回调里拿得到）
+    live_pid: Option<i32>,
+    /// 最近一次收到 CUA 事件的时间：隔了很久又有事件 = 新的一次操作
+    last_seen: Option<std::time::Instant>,
     /// 用户拖过之后的左上角；`None` 表示还没拖过，用默认贴角
     pos: Option<(f64, f64)>,
     /// 鼠标是否在浮窗上（× 与它的底只在 hover 时画）
@@ -167,7 +173,12 @@ define_class!(
                     })
             });
             if on_close {
-                STATE.with(|s| s.borrow_mut().closed = true);
+                // 只关「这一次操作」：同一个 pid 后续帧不再弹，换应用就重新出现。
+                STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.closed = true;
+                    st.closed_pid = st.live_pid;
+                });
                 self.setHidden(true);
                 return;
             }
@@ -384,8 +395,29 @@ impl Preview {
         })
     }
 
+    /// 静默够久之后的第一个事件 = 新的一次操作：把用户点 × 关掉的浮窗放回来。
+    fn note_activity(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let idle = st
+                .last_seen
+                .is_none_or(|t| now.duration_since(t).as_secs() >= 20);
+            st.last_seen = Some(now);
+            if st.closed && idle {
+                st.closed = false;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
     /// 截图流：一条 cua 事件进来，只有带图才换画面。
     pub fn on_event(&mut self, ev: &CuaEvent) {
+        if self.note_activity() {
+            self.box_view.setHidden(false);
+        }
         // 实时流接管时，截图事件不再写画面：否则两边抢同一个 image_view，比例和
         // 内容会来回跳（演示回放那张图 overwrite 实时抓到的画面就是这么来的）。
         if self.live_pid.is_some() {
@@ -469,8 +501,17 @@ impl Preview {
 
     /// 切到「实时抓这个 pid 的应用」；`None` 停下并回到截图事件流。
     pub fn set_live(&mut self, pid: Option<i32>) {
+        // 换了操作对象 = 新的一次操作：之前手动关掉的浮窗重新出现。
         if self.live_pid != pid {
             self.live_pid = pid;
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.live_pid = pid;
+                // 换了操作对象 = 新的一次操作：之前手动关掉的浮窗重新出现。
+                if st.closed && st.closed_pid.is_some() && st.closed_pid != pid {
+                    st.closed = false;
+                }
+            });
         }
     }
 
@@ -566,15 +607,32 @@ impl Preview {
         let Some(pid) = self.live_pid else {
             return;
         };
+        // 实时流下事件可能很稀：这里也按静默 20s 判定「新的一次操作」，把关掉的
+        // 浮窗放回来（否则抓同一个应用时会永远不出现）。
+        let idle = STATE.with(|s| {
+            let st = s.borrow();
+            st.closed
+                && st
+                    .last_seen
+                    .is_none_or(|t| t.elapsed().as_secs() >= 20)
+        });
+        if idle {
+            STATE.with(|s| s.borrow_mut().closed = false);
+            self.box_view.setHidden(false);
+        }
         if STATE.with(|s| s.borrow().closed) {
             return;
         }
         let n = self.frames + 1;
         self.frames = n;
-        match crate::app::live::capture(pid, self.mtm) {
-            Some(img) => self.on_frame(&img),
-            None => {}
-        }
+        // 每帧的 CGImage/NSGraphicsContext/临时 NSImage 都会 autorelease，这里在
+        // 主线程 runloop 里被反复调用（没有自己的 pool），不手动收就会一路攒到
+        // 几十上百 MB —— 打包后「一开就 178MB」的大头就是它。
+        objc2::rc::autoreleasepool(|_pool| {
+            if let Some(img) = crate::app::live::capture(pid, self.mtm) {
+                self.on_frame(&img);
+            }
+        });
     }
 }
 

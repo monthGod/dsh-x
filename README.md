@@ -71,6 +71,24 @@ cargo build --release
 `about:blank` 单独并不省内存（脏页只是被压缩/换出，footprint 不降），
 所以休眠时会对我们那条 WebContent 直接发 SIGKILL；WebKit 会在下次加载时自动重建 —— 这是实测唯一真正回收内存的办法。
 
+## 预览浮窗（CUA 被操作应用的小窗）
+
+agent 操作桌面时，壳里浮出一个小窗显示「正在操作的那个应用」。它是壳自己的一块
+`NSView`（`src/app/preview.rs`），不是第二个 WebView：
+
+| 项 | 值 |
+|---|---|
+| 画面 | 直接 `CGContextDrawImage` 画到 `NSBitmapImageRep`，Retina 2x |
+| 圆角 | 18pt，画面 `addClip()` 裁进圆角内（不然方角会盖掉圆角） |
+| 描边 | 1px 白 12%，比投影轻、又不压暗画面 |
+| 名字 | 左下角胶囊，15pt 白字；**只在 hover 时出现**（和 × 一起） |
+| 关闭 | 右上角 20pt ×，同样只在 hover 时出现 |
+| 位置 | 拖动后记住；尺寸变化按中心锚定，不会弹回左上角 |
+| 按需抓帧 | 每帧对位图做 FNV-1a 采样摘要，内容没变就不重绘、不吃 CPU |
+| 内存 | 每帧开一个 `autoreleasepool`：不手动收的话 CGImage/NSGraphicsContext 会一路攒到 170MB+ |
+
+排障：`DSH_X_DEBUG=1` 打印浮窗窗口号与位置；`screencapture -l <窗口号>` 只截这一块。
+
 ## 配置（环境变量）
 
 | 变量 | 默认 | 说明 |
@@ -78,6 +96,9 @@ cargo build --release
 | `DSH_X_PORT` | 3080 | 端口 |
 | `DSH_X_HOST` | 回环 | 绑定地址。要给局域网/远程用就填本机网卡 IP（如 `10.0.89.102`），**`0.0.0.0` 会被 dsh 拒绝**；绑了非回环地址会自动补 `--trusted-host` |
 | `DSH_X_BIN` | PATH 查找 | dsh 可执行文件 |
+| `DSH_X_PREVIEW_DEMO` | 关 | 强制显示预览浮窗（不接 CUA 也能看） |
+| `DSH_X_PREVIEW_PID` | 空 | 要抓取画面的应用 pid |
+| `DSH_X_DEBUG` | 关 | 打印浮窗窗口号/位置等排障日志 |
 | `DSH_X_HIBERNATE_SECS` | 60 | 隐藏多久后进入非活跃（0 = 关窗即进入） |
 | `DSH_X_HEALTH_SECS` | 15 | 健康巡检间隔 |
 | `DSH_X_METRICS=1` | — | 每 10s 打印内存 |
