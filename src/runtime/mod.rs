@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod cua;
+pub mod cua_feed;
 pub mod dsh;
 pub mod embed;
 pub mod supervisor;

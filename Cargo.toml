@@ -38,6 +38,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes"] }
 # preserve_order：改 profile 的 package.json 时不要按字母重排用户原有的键
 serde_json = { version = "1", features = ["preserve_order"] }
+ruzstd = { version = "0.8.2", default-features = false, features = ["std"] }
+objc2-app-kit = "0.3"
 
 [profile.release]
 opt-level = "s"

@@ -71,6 +71,8 @@ pub enum UserEvent {
     Show,
     /// 退出
     Quit,
+    /// CUA 动作（后台解析会话日志得来的，用于左上角预览浮窗）
+    CuaPreview(runtime::cua_feed::CuaEvent),
     /// 仅测试用：自动隐藏
     AutoHide,
 }
@@ -104,6 +106,11 @@ fn install_exit_signal_handlers() {
 }
 
 /// `DSH_X_DEBUG=1` 时把 IPC 探测之类的高频日志也打出来（默认静默，避免刷屏）。
+/// 左上角 CUA 预览浮窗开关（`DSH_X_PREVIEW=0` 关掉）。
+pub fn preview_enabled() -> bool {
+    std::env::var("DSH_X_PREVIEW").map(|v| v != "0").unwrap_or(true)
+}
+
 pub fn debug() -> bool {
     std::env::var("DSH_X_DEBUG").map(|v| v != "0").unwrap_or(false)
 }
@@ -177,6 +184,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // 自检入口：把会话日志里的 CUA 动作解析出来打一遍（不开窗口）
+    if std::env::var_os("DSH_X_PREVIEW_DUMP").is_some() {
+        match runtime::cua_feed::newest_session_file() {
+            Some(p) => {
+                eprintln!("[preview-dump] {}", p.display());
+                runtime::cua_feed::dump(&p, 20);
+            }
+            None => eprintln!("[preview-dump] 没有活跃会话"),
+        }
+        std::process::exit(0);
+    }
+
     init_logging();
 
     let mut cfg = Config::from_env();
@@ -240,6 +259,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tray = tray::Tray::install();
 
     let mut shell = App::new(window, webview, Config::from_env(), tray);
+
+    // CUA 预览浮窗：纯 AppKit（NSVisualEffectView + NSTextField），不起第二个 webview，
+    // 因此没有额外的 WebContent 进程。数据来自会话日志 + attachment，不碰 TCC。
+    #[cfg(target_os = "macos")]
+    let mut preview = {
+        use tao::platform::macos::WindowExtMacOS;
+        let ns = shell.window.ns_window() as *mut objc2::runtime::AnyObject;
+        if preview_enabled() {
+            app::preview::Preview::new(ns)
+        } else {
+            None
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut preview: Option<()> = None;
+    // 浮窗下一轮自检时刻（悬停/淡出/跟随都要它）
+    let mut preview_at: Option<Instant> = None;
+
+    // 调试用：`DSH_X_PREVIEW_PID=1234` 直接锁定一个进程看实时画面
+    #[cfg(target_os = "macos")]
+    if let Some(pv) = preview.as_mut() {
+        if let Some(p) = std::env::var("DSH_X_PREVIEW_PID")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            pv.set_live(Some(p));
+            preview_at = pv.next_tick();
+        }
+    }
+
+    // 自检：把会话日志里最后一条带图的动作回放进浮窗（不依赖真实 cua 调用）
+    #[cfg(target_os = "macos")]
+    if preview.is_some() && std::env::var_os("DSH_X_PREVIEW_DEMO").is_some() {
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let Some(path) = runtime::cua_feed::newest_session_file() else {
+                return;
+            };
+            let evs = runtime::cua_feed::replay_last(&path, 400);
+            let pick = evs
+                .iter()
+                .rev()
+                .find(|e| e.image.is_some())
+                .cloned()
+                .or_else(|| evs.last().cloned());
+            if let Some(ev) = pick {
+                eprintln!("[dsh-x] demo 回放: {}", ev.title);
+                let _ = p.send_event(UserEvent::CuaPreview(ev));
+            }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    if preview.is_some() {
+        let p = proxy.clone();
+        std::thread::spawn(move || {
+            let mut feed = runtime::cua_feed::Feed::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(300));
+                for ev in feed.poll() {
+                    if p.send_event(UserEvent::CuaPreview(ev)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
 
     // 3 秒后只读复查一次红绿灯位置（确认 AppKit 没在启动布局里把它摆回去）
     {
@@ -354,7 +441,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fullscreen_was = false;
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = match app::next_timer(hibernate_at, watch_at) {
+        *control_flow = match app::next_timer(app::next_timer(hibernate_at, watch_at), preview_at) {
             Some(at) => ControlFlow::WaitUntil(at),
             None => ControlFlow::Wait,
         };
@@ -398,6 +485,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         shell.probe_auth(&proxy);
                     }
                     // 页面起来之后 WKContentView 才建出来，这时才谈得上改右键菜单
+                    #[cfg(target_os = "macos")]
+                    if let Some(pv) = preview.as_mut() {
+                        // 方案 1：导航完成后 WebView 会重排层级，把预览框重提到最上层
+                        pv.reassert();
+                    }
                     #[cfg(target_os = "macos")]
                     if is_local_http {
                         use tao::platform::macos::WindowExtMacOS;
@@ -484,9 +576,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         });
                     }
                 }
+                UserEvent::CuaPreview(ev) => {
+                    #[cfg(target_os = "macos")]
+                    if let Some(pv) = preview.as_mut() {
+                        if let Some(name) = ev.app.as_deref() {
+                            pv.set_target_name(name);
+                        }
+                        pv.on_event(&ev);
+                        // B：切到「实时抓这个 pid 的应用画面」。
+                        // 日志里翻出来的旧事件可能指向已经退出的进程，先探活。
+                        if app::preview::live_enabled() {
+                            if let Some(pid) = ev.pid.filter(|p| unsafe {
+                                libc::kill(*p, 0) == 0
+                            }) {
+                                pv.set_live(Some(pid));
+                            }
+                        }
+                        preview_at = pv.next_tick();
+                    }
+                    let _ = &ev;
+                }
                 UserEvent::AutoHide => {
                     eprintln!("[dsh-x] {} AutoHide 事件", stamp());
                     shell.hide();
+                    if let Some(pv) = preview.as_mut() {
+                        pv.hide_now();
+                    }
+                    preview_at = None;
                     let now = Instant::now();
                     hibernate_at = Some(now + hibernate_after);
                 }
@@ -515,6 +631,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 eprintln!("[dsh-x] {} 关窗 -> 隐藏", stamp());
                 shell.hide();
+                if let Some(pv) = preview.as_mut() {
+                    pv.hide_now();
+                }
+                preview_at = None;
                 hibernate_at = Some(Instant::now() + hibernate_after);
             }
             // 点 Dock 图标 → 恢复
@@ -588,6 +708,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if !shell.window.is_visible() {
                             shell.hibernate_page();
                         }
+                    }
+                }
+
+                // 浮窗自检：悬停、点 ×、淡出、跟随主窗口。没有内容时就 80ms 一轮，
+                // 隐藏后 preview_at 变 None，循环回到纯等待，不再空转。
+                if let Some(pv) = preview.as_mut() {
+                    if preview_at.is_some_and(|at| now >= at) {
+                        pv.tick();
+                        preview_at = pv.next_tick();
                     }
                 }
             }

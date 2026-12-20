@@ -1,0 +1,638 @@
+//! CUA 操作预览：贴在 DSH X 主窗口左上角的一块「画面」。
+//!
+//! 关键取舍——**用子视图，不用第二个窗口**。实测在主窗口上再开一个 360×240 的
+//! NSPanel（无论是否带毛玻璃、是否半透明、是否 join all spaces、轮询快慢），
+//! 进程 RSS 都会从 ~100MB 涨到 ~170MB；只创建不显示则是 0 增长。所以这里把
+//! 浮窗做成主窗口 `contentView` 里的一个子视图：不新增窗口，WindowServer 不用
+//! 额外合成缓冲，内存几乎为零。代价是不能拖出主窗口范围（拖拽会夹在窗口内）。
+//!
+//! 交互全部靠 AppKit 事件（`mouseDown/Dragged/Up` + tracking area），**没有任何
+//! 定时器**：不操作时不唤醒 CPU，也不做无谓重绘。
+
+use std::cell::RefCell;
+
+use objc2::rc::Retained;
+use objc2::runtime::NSObjectProtocol;
+use objc2::{define_class, msg_send, AnyThread, MainThreadOnly, MainThreadMarker};
+use objc2_app_kit::{
+    NSBezierPath, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSEvent,
+    NSGraphicsContext, NSFont, NSImage, NSShadow, NSTextField, NSImageView, NSBitmapImageRep, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+use crate::runtime::cua_feed::CuaEvent;
+
+/// 预览框尺寸（16:10，够看清 agent 点了哪）。
+pub const W: f64 = 360.0;
+pub const H: f64 = 240.0;
+/// 距主窗口左上角的内缩。
+const INSET_X: f64 = 12.0;
+/// 顶部要避开红绿灯。
+const INSET_TOP: f64 = 56.0;
+/// 关闭按钮边长与内缩。
+const CLOSE: f64 = 20.0;
+const CLOSE_PAD: f64 = 8.0;
+/// 位图按 2x 落位，Retina 上仍然清晰。
+const IMG_SCALE: f64 = 2.0;
+
+/// 视图状态放 thread_local：AppKit 回调拿不到 Rust 的 `&mut Preview`，
+/// 而这些都是主线程上的一次性状态。
+#[derive(Default)]
+struct BoxState {
+    start_mouse: (f64, f64),
+    start_origin: (f64, f64),
+    dragging: bool,
+    /// 用户点过 ×：本次运行不再自动弹
+    closed: bool,
+    /// 用户拖过之后的左上角；`None` 表示还没拖过，用默认贴角
+    pos: Option<(f64, f64)>,
+    /// 鼠标是否在浮窗上（× 与它的底只在 hover 时画）
+    hovered: bool,
+    /// 正在看的应用名（底部条上显示）
+    target: Option<String>,
+    /// 上一帧的框尺寸：尺寸变了按「中心不动」挪，别让浮窗往左上跑
+    last_size: Option<(f64, f64)>,
+    close_view: Option<Retained<NSImageView>>,
+    /// 底部名字胶囊上的字（hover 时和 × 一起显隐）
+    label_view: Option<Retained<NSTextField>>,
+    box_view: Option<Retained<PreviewBox>>,
+    /// 当前要画的帧；由 `Preview` 写、`drawRect:` 读
+    image: Option<Retained<NSImage>>,
+}
+
+thread_local! {
+    static STATE: RefCell<BoxState> = RefCell::new(BoxState::default());
+}
+
+define_class!(
+    // SAFETY: NSView 没有子类化约束；本类不实现 Drop。
+    //
+    // 父类用 NSView 而不是 NSBox：NSBox 会按 contentView + 边距自己排版，子视图
+    // 被塞进偏移的小区域（画面缩在左下角就是这么来的）。自己画圆角底更可控。
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "DshxPreviewBox"]
+    struct PreviewBox;
+
+    unsafe impl NSObjectProtocol for PreviewBox {}
+
+    impl PreviewBox {
+        /// 圆角深色底 + 画面 + 底部名字胶囊：全自己画，一层搞定。
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let b = self.bounds();
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(b, 18.0, 18.0);
+
+            // 先裁到圆角里再画：不然画面是方的，四个角会把圆角盖掉。
+            if let Some(ctx) = NSGraphicsContext::currentContext() {
+                ctx.saveGraphicsState();
+            }
+            path.addClip();
+            NSColor::colorWithSRGBRed_green_blue_alpha(0.09, 0.09, 0.11, 0.92).setFill();
+            path.fill();
+
+            // 画面也自己画：只有这一层在做缩放，不受 NSImageView 的缩放/对齐
+            // 策略影响（之前那张图缩在左下角就是它干的）。
+            let img = STATE.with(|s| s.borrow().image.clone());
+            if let Some(img) = img {
+                let sz = img.size();
+                if sz.width > 0.0 && sz.height > 0.0 {
+                    img.drawInRect_fromRect_operation_fraction(
+                        b,
+                        NSRect::new(NSPoint::new(0.0, 0.0), sz),
+                        NSCompositingOperation::Copy,
+                        1.0,
+                    );
+                }
+            }
+            // 名字胶囊：左下角一小颗，压在画面上，只占它自己那么大。
+            // 画在裁剪区里，圆角会把它的边修掉，不会探出轮廓。
+            let name_len = STATE.with(|s| {
+                s.borrow().target.as_ref().map_or(0, |t| t.chars().count())
+            });
+            if name_len > 0 && STATE.with(|s| s.borrow().hovered) {
+                let r = Preview::pill_rect(b.size.width, name_len);
+                if r.size.width > 1.0 {
+                    NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.42).setFill();
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        r,
+                        r.size.height / 2.0,
+                        r.size.height / 2.0,
+                    )
+                    .fill();
+                }
+            }
+
+            if let Some(ctx) = NSGraphicsContext::currentContext() {
+                ctx.restoreGraphicsState();
+            }
+
+            // 极轻描边：1px 白 12%，沿同一圆角路径描一半像素内缩，把画面和
+            // 底层内容分开 —— 比投影更有效，又不压暗画面。
+            path.setLineWidth(1.0);
+            NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.12).setStroke();
+            path.stroke();
+
+            // × 只在 hover 时露：画面平时完全不遮挡；底色是 26pt 半透明圆。
+            if STATE.with(|s| s.borrow().hovered) {
+                let d = CLOSE + 6.0;
+                let r = NSRect::new(
+                    NSPoint::new(
+                        b.size.width - CLOSE - CLOSE_PAD - 3.0,
+                        b.size.height - CLOSE - CLOSE_PAD - 3.0,
+                    ),
+                    NSSize::new(d, d),
+                );
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.55).setFill();
+                NSBezierPath::bezierPathWithOvalInRect(r).fill();
+            }
+        }
+
+        /// 按下：落在 × 上就关掉，否则开始拖。
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            let p = self.convertPoint_fromView(event.locationInWindow(), None);
+            let on_close = STATE.with(|s| {
+                let st = s.borrow();
+                st.close_view
+                    .as_ref()
+                    .is_some_and(|cv| {
+                        let f = cv.frame();
+                        !cv.isHidden()
+                            && p.x >= f.origin.x
+                            && p.x <= f.origin.x + f.size.width
+                            && p.y >= f.origin.y
+                            && p.y <= f.origin.y + f.size.height
+                    })
+            });
+            if on_close {
+                STATE.with(|s| s.borrow_mut().closed = true);
+                self.setHidden(true);
+                return;
+            }
+            let m = NSEvent::mouseLocation();
+            let o = self.frame().origin;
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.start_mouse = (m.x, m.y);
+                st.start_origin = (o.x, o.y);
+                st.dragging = true;
+            });
+        }
+
+        /// 拖动：按鼠标位移移动自己，并夹在父视图范围内。
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, _event: &NSEvent) {
+            let Some((sx, sy, ox, oy)) = STATE.with(|s| {
+                let st = s.borrow();
+                st.dragging
+                    .then_some((st.start_mouse.0, st.start_mouse.1, st.start_origin.0, st.start_origin.1))
+            }) else {
+                return;
+            };
+            let m = NSEvent::mouseLocation();
+            let mut x = ox + (m.x - sx);
+            let mut y = oy + (m.y - sy);
+            if let Some(sv) = unsafe { self.superview() } {
+                let b = sv.bounds();
+                let f = self.frame();
+                let max_x = (b.size.width - f.size.width).max(b.origin.x);
+                let max_y = (b.size.height - f.size.height).max(b.origin.y);
+                x = x.clamp(b.origin.x, max_x);
+                y = y.clamp(b.origin.y, max_y);
+            }
+            self.setFrameOrigin(NSPoint::new(x, y));
+            STATE.with(|s| s.borrow_mut().pos = Some((x, y)));
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            STATE.with(|s| s.borrow_mut().dragging = false);
+        }
+
+        /// × 常显，这两个事件只保留追踪区语义（原来靠它们显隐）。
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.set_hover(true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.set_hover(false);
+        }
+
+        /// 窗口没激活时点预览框也别让第一次点击被吞掉。
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: &NSEvent) -> bool {
+            true
+        }
+    }
+);
+
+impl PreviewBox {
+        /// hover 态：× 显隐 + 底重画（底色是在 drawRect 里画的，不会自己刷新）。
+        fn set_hover(&self, on: bool) {
+            let changed = STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                if st.hovered == on {
+                    false
+                } else {
+                    st.hovered = on;
+                    if let Some(cv) = st.close_view.as_ref() {
+                        cv.setHidden(!on);
+                    }
+                    if let Some(lbl) = st.label_view.as_ref() {
+                        lbl.setHidden(!on);
+                    }
+                    true
+                }
+            });
+            if changed {
+                self.setNeedsDisplay(true);
+            }
+        }
+
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let this = mtm.alloc::<Self>();
+        let this: Retained<Self> = unsafe { msg_send![this, initWithFrame: frame] };
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                this.bounds(),
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&this),
+                None,
+            )
+        };
+        this.addTrackingArea(&area);
+        // 浮在页面上要有层次：往下偏一点的柔和投影，靠 NSShadow 交给窗口服务器画
+        let shadow = NSShadow::new();
+        shadow.setShadowOffset(NSSize::new(0.0, -4.0));
+        shadow.setShadowBlurRadius(20.0);
+        shadow.setShadowColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            0.0, 0.0, 0.0, 0.28,
+        )));
+        this.setShadow(Some(&shadow));
+        this
+    }
+}
+
+/// 浮窗句柄。真正的状态在 `STATE` 里，这里只持有视图引用。
+pub struct Preview {
+    #[allow(dead_code)]
+    box_view: Retained<PreviewBox>,
+    label: Retained<NSTextField>,
+    mtm: MainThreadMarker,
+    /// 正在实时抓取的应用 pid（来自 `CuaEvent.pid`）
+    live_pid: Option<i32>,
+    /// 已经挂过一帧画面（决定 navigate 之后要不要重新露面）
+    has_image: bool,
+    /// 实时流已抓帧数（诊断用）
+    frames: u64,
+    /// 当前画面的宽高比，预览框跟着它变（竖窗口不再留大片黑边）
+    aspect: f64,
+}
+
+/// 实时流开关：默认开，`DSH_X_PREVIEW_LIVE=0` 关掉（只留截图事件流）。
+pub fn live_enabled() -> bool {
+    !matches!(
+        std::env::var("DSH_X_PREVIEW_LIVE").as_deref(),
+        Ok("0") | Ok("off") | Ok("false")
+    )
+}
+
+/// 实时抓帧间隔。500ms 够看清操作落点，又把 CGWindowListCreateImage 的
+/// 一位图（2x 屏约 15MB 瞬态）压到每秒两次。
+const LIVE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl Preview {
+    /// 把预览框挂到主窗口内容视图上。只在主线程调用。
+    ///
+    /// 接裸指针是为了让 `main.rs` 不必依赖 objc2-app-kit。
+    pub fn new(parent: *mut objc2::runtime::AnyObject) -> Option<Self> {
+        let mtm = MainThreadMarker::new()?;
+        if parent.is_null() {
+            return None;
+        }
+        let window: &NSWindow = unsafe { &*(parent as *const NSWindow) };
+        let content: Retained<NSView> = window.contentView()?;
+        // 排障口：DSH_X_DEBUG=1 时打出窗口号，便于 screencapture -l 只截自己
+        if std::env::var_os("DSH_X_DEBUG").is_some() {
+            eprintln!("[preview] win {} bounds {:?}", window.windowNumber(), content.bounds());
+        }
+
+        let cb = content.bounds();
+        let frame = NSRect::new(
+            NSPoint::new(INSET_X, cb.size.height - INSET_TOP - H),
+            NSSize::new(W, H),
+        );
+
+        let box_view = PreviewBox::new(mtm, frame);
+        box_view.setHidden(true);
+
+
+
+        let close_view = NSImageView::new(mtm);
+        if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("xmark"),
+            None,
+        ) {
+            close_view.setImage(Some(&img));
+        }
+        close_view.setContentTintColor(Some(&NSColor::whiteColor()));
+        // hover 才显（判定范围是整个浮窗，不是只有 × 那一小块）
+        close_view.setHidden(true);
+        close_view.setFrame(NSRect::new(
+            NSPoint::new(W - CLOSE - CLOSE_PAD, H - CLOSE - CLOSE_PAD),
+            NSSize::new(CLOSE, CLOSE),
+        ));
+
+        box_view.addSubview(&close_view);
+
+        // 底部应用名：不可编辑的 label，白字小号，压在底部条上
+        let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(15.0)));
+        label.setTextColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+            1.0, 1.0, 1.0, 0.85,
+        )));
+        label.setDrawsBackground(false);
+        label.setBezeled(false);
+        label.setEditable(false);
+        label.setHidden(true);
+        box_view.addSubview(&label);
+        // 放在最上层：晚于 WKWebView 加进来，压住它。
+        content.addSubview_positioned_relativeTo(&box_view, NSWindowOrderingMode::Above, None);
+
+        STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.close_view = Some(close_view);
+            st.label_view = Some(label.clone());
+            st.box_view = Some(box_view.clone());
+        });
+
+        Some(Self {
+            box_view,
+            label,
+            mtm,
+            live_pid: None,
+            has_image: false,
+            frames: 0,
+            aspect: W / H,
+        })
+    }
+
+    /// 截图流：一条 cua 事件进来，只有带图才换画面。
+    pub fn on_event(&mut self, ev: &CuaEvent) {
+        // 实时流接管时，截图事件不再写画面：否则两边抢同一个 image_view，比例和
+        // 内容会来回跳（演示回放那张图 overwrite 实时抓到的画面就是这么来的）。
+        if self.live_pid.is_some() {
+            return;
+        }
+        let Some(path) = ev.image.as_deref() else {
+            return;
+        };
+        if STATE.with(|s| s.borrow().closed) {
+            return;
+        }
+        if let Some(img) = load_thumb(path) {
+            self.set_image(&img);
+        }
+    }
+
+    /// 实时流（B）：直接把一帧挂上去。
+    #[allow(dead_code)]
+    pub fn on_frame(&mut self, img: &NSImage) {
+        if STATE.with(|s| s.borrow().closed) {
+            return;
+        }
+        self.set_image(img);
+    }
+
+    /// 换一帧：记比例、交给 drawRect、重贴尺寸并重提层级。
+    fn set_image(&mut self, img: &NSImage) {
+        self.aspect = aspect_of(img);
+        // 借来的引用由 STATE 自己持一份（+1 retain），调用方不必给所有权
+        let owned = unsafe { Retained::retain(img as *const NSImage as *mut NSImage) }
+            .expect("NSImage retain");
+        STATE.with(|s| s.borrow_mut().image = Some(owned));
+        self.has_image = true;
+        self.reveal();
+    }
+
+    /// 记住当前在看的应用名（底部条显示用）。
+    pub fn set_target_name(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        let changed = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            let same = st.target.as_deref() == Some(name);
+            if !same {
+                st.target = Some(name.to_string());
+            }
+            !same
+        });
+        if changed {
+            self.sync_label();
+            self.sync_label();
+            self.box_view.setNeedsDisplay(true);
+        }
+    }
+
+    /// 底部名字胶囊的位置与大小（drawRect 和 label 排版共用一套算法）。
+    fn pill_rect(box_w: f64, name_len: usize) -> NSRect {
+        // 字号 15pt（比右上角 × 略小一号），胶囊 28pt 高。
+        let h = 28.0;
+        let w = (9.0 * name_len as f64 + 24.0).clamp(0.0, (box_w - 24.0).max(0.0));
+        NSRect::new(NSPoint::new(12.0, 12.0), NSSize::new(w, h))
+    }
+
+    /// 把底部名字标签的文案与位置同步到当前框。
+    fn sync_label(&mut self) {
+        let text = STATE.with(|s| s.borrow().target.clone());
+        {
+            let lbl = &self.label;
+            lbl.setStringValue(&NSString::from_str(text.as_deref().unwrap_or("")));
+            let b = self.box_view.bounds();
+            let p = Self::pill_rect(b.size.width, text.as_deref().map_or(0, |t| t.chars().count()));
+            let lh = 19.0;
+            lbl.setFrame(NSRect::new(
+                NSPoint::new(p.origin.x + 12.0, p.origin.y + (p.size.height - lh) / 2.0),
+                NSSize::new((p.size.width - 24.0).max(1.0), lh),
+            ));
+        }
+    }
+
+    /// 切到「实时抓这个 pid 的应用」；`None` 停下并回到截图事件流。
+    pub fn set_live(&mut self, pid: Option<i32>) {
+        if self.live_pid != pid {
+            self.live_pid = pid;
+        }
+    }
+
+    /// 页面导航/重载之后 WebView 会重排层级，把预览框盖住或挤掉；这里只重提
+    /// 层级、不动显隐（用户点过 × 的、被 AutoHide 藏起来的保持原样）。
+    pub fn reassert(&mut self) {
+        if !self.has_image || STATE.with(|s| s.borrow().closed) || self.box_view.isHidden() {
+            return;
+        }
+        self.reveal();
+    }
+
+    /// 按住画面比例算框的大小：横窗口撑满 360 宽，竖窗口撑满 240 高，
+    /// 都不超过 360×240，这样画面永远填满框、不留大片空白。
+    fn box_size(&self) -> (f64, f64) {
+        let a = if self.aspect.is_finite() && self.aspect > 0.05 {
+            self.aspect
+        } else {
+            W / H
+        };
+        let a = a.clamp(0.35, 3.0);
+        if a >= W / H {
+            (W, (W / a).max(60.0))
+        } else {
+            ((H * a).max(80.0), H)
+        }
+    }
+
+    fn reveal(&mut self) {
+        let (bw, bh) = self.box_size();
+        if let Some(content) = unsafe { self.box_view.superview() } {
+            let cb = content.bounds();
+            // 位置优先用用户拖过的那个点；只有从没拖过才贴左上角。
+            let (mut x, mut y) = STATE.with(|s| s.borrow().pos).unwrap_or_else(|| {
+                (INSET_X, (cb.size.height - INSET_TOP - bh).max(cb.origin.y))
+            });
+            // 框尺寸变了（切到别的窗口、画面比例变了）按中心锚定挪一下：
+            // 用户把浮窗拖到右下角后，画面变高不该把它顶回左上角。
+            let prev = STATE.with(|s| s.borrow().last_size);
+            if let (Some((pw, ph)), Some(_)) = (prev, STATE.with(|s| s.borrow().pos)) {
+                x -= (bw - pw) / 2.0;
+                y -= (bh - ph) / 2.0;
+            }
+            let x = x.clamp(cb.origin.x, (cb.size.width - bw).max(cb.origin.x));
+            let y = y.clamp(cb.origin.y, (cb.size.height - bh).max(cb.origin.y));
+            STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.pos = Some((x, y));
+                st.last_size = Some((bw, bh));
+            });
+            if std::env::var_os("DSH_X_DEBUG").is_some() {
+                eprintln!("[preview] 位置 ({x:.0},{y:.0}) 尺寸 ({bw:.0},{bh:.0})");
+            }
+            self.box_view
+                .setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(bw, bh)));
+            // 画面在 drawRect: 里直接铺满 bounds，这里只需要让框重画
+            self.box_view.setNeedsDisplay(true);
+            STATE.with(|s| {
+                if let Some(close) = s.borrow().close_view.clone() {
+                    close.setFrame(NSRect::new(
+                        NSPoint::new(bw - CLOSE - CLOSE_PAD, bh - CLOSE - CLOSE_PAD),
+                        NSSize::new(CLOSE, CLOSE),
+                    ));
+                }
+            });
+        }
+        // WKWebView 是后加进来的层，会话切换/重载后可能被摆到前面，所以每次显示
+        // 都把预览框重新提到最上层（这比等它自己被盖住再去修便宜）。
+        if let Some(content) = unsafe { self.box_view.superview() } {
+            content.addSubview_positioned_relativeTo(
+                &self.box_view,
+                NSWindowOrderingMode::Above,
+                None,
+            );
+        }
+        self.box_view.setHidden(false);
+    }
+
+    pub fn hide_now(&mut self) {
+        self.box_view.setHidden(true);
+    }
+
+    /// 交互全走 AppKit 事件，只有「实时抓某个应用」时才需要唤醒；停下或关掉
+    /// 就回 `None`，事件循环回到纯等待。
+    pub fn next_tick(&self) -> Option<std::time::Instant> {
+        if self.live_pid.is_none() || STATE.with(|s| s.borrow().closed) {
+            return None;
+        }
+        Some(std::time::Instant::now() + LIVE_EVERY)
+    }
+
+    pub fn tick(&mut self) {
+        let Some(pid) = self.live_pid else {
+            return;
+        };
+        if STATE.with(|s| s.borrow().closed) {
+            return;
+        }
+        let n = self.frames + 1;
+        self.frames = n;
+        match crate::app::live::capture(pid, self.mtm) {
+            Some(img) => self.on_frame(&img),
+            None => {}
+        }
+    }
+}
+
+/// `NSImage` 的宽高比（点为单位）。
+fn aspect_of(img: &NSImage) -> f64 {
+    let sz = img.size();
+    if sz.height > 0.0 {
+        sz.width / sz.height
+    } else {
+        W / H
+    }
+}
+
+/// 把截图缩到浮窗尺寸以内的位图（Retina 下按 2x 落位）。
+fn load_thumb(path: &std::path::Path) -> Option<Retained<NSImage>> {
+    let name = NSString::from_str(&path.to_string_lossy());
+    let big = NSImage::initWithContentsOfFile(NSImage::alloc(), &name)?;
+    let src = big.size();
+    if src.width <= W && src.height <= H {
+        return Some(big);
+    }
+    let k = (W * IMG_SCALE / src.width).min(H * IMG_SCALE / src.height);
+    let w = (src.width * k).round().max(1.0) as isize;
+    let h = (src.height * k).round().max(1.0) as isize;
+
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            w,
+            h,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    let px_w = rep.pixelsWide() as f64;
+    let px_h = rep.pixelsHigh() as f64;
+
+    let ctx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    let prev = NSGraphicsContext::currentContext();
+    NSGraphicsContext::setCurrentContext(Some(&ctx));
+    big.drawInRect_fromRect_operation_fraction(
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(px_w, px_h)),
+        NSRect::new(NSPoint::new(0.0, 0.0), src),
+        NSCompositingOperation::Copy,
+        1.0,
+    );
+    NSGraphicsContext::setCurrentContext(prev.as_deref());
+
+    let img = NSImage::initWithSize(
+        NSImage::alloc(),
+        NSSize::new(px_w / IMG_SCALE, px_h / IMG_SCALE),
+    );
+    img.addRepresentation(&rep);
+    Some(img)
+}
