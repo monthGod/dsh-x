@@ -1,7 +1,8 @@
 //! B 方案：抓「DSH X 正在操作的那个应用」的窗口画面。
 //!
-//! 依据：`CuaEvent.pid` 来自 CUA 的 `appHandle`（`:app:<pid>` 后缀），就是被操作
-//! 应用的进程；这里按 pid 找出它最上层的普通窗口，用 CoreGraphics 同步抓一帧。
+//! 依据：`CuaEvent.pid` 从 CUA 的 `getApp`/`listApps` 结果里学到。`appHandle`
+//! 是不透明句柄（`<uuid>:app:<序号>`，序号不是 pid），不能拿后缀当 pid。
+//! 这里按真实 pid 找出该应用最上层的普通窗口，用 CoreGraphics 同步抓一帧。
 //!
 //! 只用 CoreGraphics 的 C 接口（`CGWindowListCopyWindowInfo` /
 //! `CGWindowListCreateImage`），不引入新依赖、不起进程；抓完立刻缩到 720×480，

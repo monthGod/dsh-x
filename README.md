@@ -1,5 +1,7 @@
 # DSH X
 
+内部 crate 名 `dshx`，产品名 `DSH X`。
+
 把 DeepSeek Harness（DSH）的 Web GUI 包成一台 Mac 上的原生桌面 App：**Rust + 系统自带的
 WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
 

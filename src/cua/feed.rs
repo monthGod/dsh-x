@@ -32,7 +32,8 @@ pub struct CuaEvent {
     pub title: String,
     /// 目标应用名（日志里学到过就有）
     pub app: Option<String>,
-    /// 目标进程 pid（来自 `appHandle` 的 `:app:<pid>` 后缀）
+    /// 目标进程 pid（从 `getApp`/`listApps` 结果里的 pid 学到；
+    /// `appHandle` 本身是不透明句柄，后缀不是 pid）
     pub pid: Option<i32>,
     /// 截图文件（模型调用过 screenshot 时才有）
     pub image: Option<PathBuf>,
@@ -42,14 +43,135 @@ pub struct CuaEvent {
     pub at: u64,
 }
 
+/// 从会话日志里学到的 appHandle 索引。
+///
+/// CUA 的 `appHandle` 是不透明句柄（形如 `<uuid>:app:<n>`，`n` 只是该
+/// helper 内部的序号，不是进程 pid）。真正的 pid 只在 `getApp`/`listApps`/
+/// `findApps` 的结果里；先按 appHandle 收名字，再用应用名/ bundle id 把
+/// 结果里的 pid 对回来。否则实时抓帧会拿着序号当 pid，永远抓不到画面，
+/// 浮窗就停在上一张截图上。
+#[derive(Default)]
+struct AppIndex {
+    names: HashMap<String, String>,
+    bundles: HashMap<String, String>,
+    pids: HashMap<String, i32>,
+    by_name: HashMap<String, Option<i32>>,
+    by_bundle: HashMap<String, Option<i32>>,
+}
+
+impl AppIndex {
+    fn learn(&mut self, v: &serde_json::Value) {
+        self.observe(v);
+        self.resolve_all();
+    }
+
+    fn observe(&mut self, v: &serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                let handle = map.get("appHandle").and_then(|x| x.as_str());
+                let name = map
+                    .get("name")
+                    .or_else(|| map.get("displayName"))
+                    .and_then(|x| x.as_str());
+                let bundle = map.get("bundleId").and_then(|x| x.as_str());
+                let pid = map
+                    .get("pid")
+                    .and_then(|x| x.as_i64())
+                    .filter(|p| *p > 0)
+                    .and_then(|p| i32::try_from(p).ok());
+
+                if let Some(pid) = pid {
+                    if let Some(name) = name {
+                        Self::remember(&mut self.by_name, name, pid);
+                    }
+                    if let Some(bundle) = bundle {
+                        Self::remember(&mut self.by_bundle, bundle, pid);
+                    }
+                }
+                if let Some(handle) = handle {
+                    if let Some(name) = name {
+                        self.names.insert(handle.to_string(), name.to_string());
+                    }
+                    if let Some(bundle) = bundle {
+                        self.bundles.insert(handle.to_string(), bundle.to_string());
+                    }
+                    if let Some(pid) = pid {
+                        self.pids.insert(handle.to_string(), pid);
+                    }
+                }
+                for val in map.values() {
+                    self.observe(val);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.observe(item);
+                }
+            }
+            // 工具结果里常常是一整段 JSON 文本；listApps 的文本没有
+            // appHandle，但有 pid，所以不能只按 appHandle 判断。
+            serde_json::Value::String(s) => {
+                if (s.contains("appHandle") || s.contains("\"pid\"")) && s.len() < 64 * 1024 {
+                    if let Ok(inner) = serde_json::from_str::<serde_json::Value>(s) {
+                        self.observe(&inner);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 同名应用可能有多个进程（例如两个企业微信）；只有一个候选时才敢认，
+    /// 有歧义就保持 None，不拿错误 pid 去抓别人的窗口。
+    fn remember(map: &mut HashMap<String, Option<i32>>, key: &str, pid: i32) {
+        match map.get(key) {
+            Some(Some(existing)) if *existing == pid => {}
+            Some(_) => {
+                map.insert(key.to_string(), None);
+            }
+            None => {
+                map.insert(key.to_string(), Some(pid));
+            }
+        }
+    }
+
+    fn resolve_one(&mut self, handle: &str) {
+        if self.pids.contains_key(handle) {
+            return;
+        }
+        let by_bundle = self
+            .bundles
+            .get(handle)
+            .and_then(|b| self.by_bundle.get(b))
+            .copied()
+            .flatten();
+        let by_name = self
+            .names
+            .get(handle)
+            .and_then(|n| self.by_name.get(n))
+            .copied()
+            .flatten();
+        if let Some(pid) = by_bundle.or(by_name) {
+            self.pids.insert(handle.to_string(), pid);
+        }
+    }
+
+    fn resolve_all(&mut self) {
+        let handles: Vec<String> = self.names.keys().cloned().collect();
+        for handle in handles {
+            self.resolve_one(&handle);
+        }
+    }
+}
+
 /// 增量 tail 一个会话日志。
 pub struct Feed {
     file: Option<PathBuf>,
     offset: u64,
     carry: Vec<u8>,
     next_scan: Option<Instant>,
-    /// appHandle → 应用名，从日志里学（getApp/listWindows 的结果里带）
-    names: HashMap<String, String>,
+    /// appHandle → 应用名/pid，从日志里的 getApp/listApps 结果学。
+    apps: AppIndex,
     /// 没有新数据时连续空转次数，用于退避
     idle: u32,
 }
@@ -61,7 +183,7 @@ impl Feed {
             offset: 0,
             carry: Vec::new(),
             next_scan: None,
-            names: HashMap::new(),
+            apps: AppIndex::default(),
             idle: 0,
         }
     }
@@ -130,7 +252,7 @@ impl Feed {
             if line.is_empty() {
                 continue;
             }
-            if let Some(ev) = parse_line(line, &mut self.names) {
+            if let Some(ev) = parse_line(line, &mut self.apps) {
                 out.push(ev);
             }
         }
@@ -178,7 +300,7 @@ impl Feed {
             self.file = Some(path);
             self.offset = len;
             self.carry.clear();
-            self.names.clear();
+            self.apps = AppIndex::default();
         }
     }
 }
@@ -240,13 +362,13 @@ fn decode_one(src: &[u8]) -> Result<(Vec<u8>, usize), ()> {
     Ok((dec.collect().unwrap_or_default(), used))
 }
 
-fn parse_line(line: &[u8], names: &mut HashMap<String, String>) -> Option<CuaEvent> {
+fn parse_line(line: &[u8], apps: &mut AppIndex) -> Option<CuaEvent> {
     let v: serde_json::Value = serde_json::from_slice(line).ok()?;
     let kind = v.get("type")?.as_str()?;
     let data = v.get("data")?;
 
-    // 顺手从任何事件里学 appHandle → 应用名
-    learn_names(data, names);
+    // 顺手从任何事件里学 appHandle → 应用名 / pid
+    apps.learn(data);
 
     let (method, params) = match kind {
         // 代码模式：每个 cua 调用一条
@@ -287,8 +409,8 @@ fn parse_line(line: &[u8], names: &mut HashMap<String, String>) -> Option<CuaEve
         return None;
     }
     let handle = params.get("appHandle").and_then(|h| h.as_str());
-    let pid = handle.and_then(pid_of);
-    let app = handle.and_then(|h| names.get(h).cloned());
+    let pid = handle.and_then(|h| apps.pids.get(h).copied());
+    let app = handle.and_then(|h| apps.names.get(h).cloned());
 
     // 只对「带结果的那条」取图（dispatch-start 没有 content）
     let (image, image_size) = match kind {
@@ -305,11 +427,6 @@ fn parse_line(line: &[u8], names: &mut HashMap<String, String>) -> Option<CuaEve
         image_size,
         at,
     })
-}
-
-fn pid_of(handle: &str) -> Option<i32> {
-    let pid = handle.rsplit(':').next()?;
-    pid.parse().ok()
 }
 
 /// 只读探测：不改变屏幕状态，显示出来只会打断「谁在点哪里」的叙事。
@@ -330,36 +447,6 @@ fn is_quiet(method: &str) -> bool {
             | "mouseMove"
             | "permissionStatus"
     )
-}
-
-fn learn_names(v: &serde_json::Value, names: &mut HashMap<String, String>) {
-    match v {
-        serde_json::Value::Object(map) => {
-            if let (Some(h), Some(n)) = (
-                map.get("appHandle").and_then(|x| x.as_str()),
-                map.get("name").and_then(|x| x.as_str()),
-            ) {
-                names.insert(h.to_string(), n.to_string());
-            }
-            for val in map.values() {
-                learn_names(val, names);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                learn_names(item, names);
-            }
-        }
-        // 工具结果里常常是一整段 JSON 文本
-        serde_json::Value::String(s) => {
-            if s.contains("appHandle") && s.len() < 64 * 1024 {
-                if let Ok(inner) = serde_json::from_str::<serde_json::Value>(s) {
-                    learn_names(&inner, names);
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 /// 在 content 里找图片附件 → 落盘路径。
@@ -563,7 +650,7 @@ pub fn replay_last(path: &Path, limit: usize) -> Vec<CuaEvent> {
     };
     let mut out: Vec<CuaEvent> = Vec::new();
     let mut offset = 0usize;
-    let mut names = HashMap::new();
+    let mut apps = AppIndex::default();
     while offset < data.len() {
         let (text, used) = decode_frames(&data[offset..], &[]);
         if used == 0 {
@@ -574,7 +661,7 @@ pub fn replay_last(path: &Path, limit: usize) -> Vec<CuaEvent> {
             if line.is_empty() {
                 continue;
             }
-            if let Some(ev) = parse_line(line, &mut names) {
+            if let Some(ev) = parse_line(line, &mut apps) {
                 out.push(ev);
                 if out.len() > limit {
                     out.remove(0);
@@ -603,8 +690,16 @@ mod tests {
     use super::*;
 
     fn parse(line: &str) -> Option<CuaEvent> {
-        let mut names = HashMap::new();
-        parse_line(line.as_bytes(), &mut names)
+        let mut apps = AppIndex::default();
+        parse_line(line.as_bytes(), &mut apps)
+    }
+
+    fn parse_many(lines: &[&str]) -> Vec<CuaEvent> {
+        let mut apps = AppIndex::default();
+        lines
+            .iter()
+            .filter_map(|line| parse_line(line.as_bytes(), &mut apps))
+            .collect()
     }
 
     #[test]
@@ -613,7 +708,8 @@ mod tests {
         let ev = parse(line).expect("应解析出事件");
         assert_eq!(ev.method, "click");
         assert_eq!(ev.title, "右键 (600, 400)");
-        assert_eq!(ev.pid, Some(35));
+        // appHandle 里的 35 只是句柄序号，不是 pid
+        assert_eq!(ev.pid, None);
         assert!(ev.image.is_none());
     }
 
@@ -644,7 +740,26 @@ mod tests {
         let line = r#"{"type":"tool/call","seq":4,"time":2,"data":{"name":"cua_typeText","arguments":"{\"appHandle\":\"AB:app:99\",\"text\":\"hello\"}"}}"#;
         let ev = parse(line).expect("老式工具面也要认");
         assert_eq!(ev.title, "\"hello\"");
-        assert_eq!(ev.pid, Some(99));
+        assert_eq!(ev.pid, None);
+    }
+
+    #[test]
+    fn pid_is_learned_from_app_metadata() {
+        let get_app = r#"{"type":"tool/ptc-dispatch","seq":1,"time":1,"data":{"name":"cua","arguments":{"method":"getApp","params":{}},"content":[{"type":"text","text":"{\"appHandle\":\"BD22:app:3\",\"name\":\"DSH X\",\"bundleId\":\"dev.dshx.shell\",\"running\":true}"}]}}"#;
+        let list_apps = r#"{"type":"tool/ptc-dispatch","seq":2,"time":2,"data":{"name":"cua","arguments":{"method":"listApps","params":{}},"content":[{"type":"text","text":"[{\"name\":\"DSH X\",\"bundleId\":\"dev.dshx.shell\",\"pid\":48168}]"}]}}"#;
+        let click = r#"{"type":"tool/ptc-dispatch","seq":3,"time":3,"data":{"name":"cua","arguments":{"method":"click","params":{"appHandle":"BD22:app:3","x":10,"y":20}}}}"#;
+        let evs = parse_many(&[get_app, list_apps, click]);
+        assert_eq!(evs.len(), 1, "getApp/listApps 是只读查询，不该冒到浮窗");
+        assert_eq!(evs[0].pid, Some(48168));
+        assert_eq!(evs[0].app.as_deref(), Some("DSH X"));
+    }
+
+    #[test]
+    fn ambiguous_names_need_a_bundle_to_map() {
+        let get_app = r#"{"type":"tool/ptc-dispatch","seq":1,"time":1,"data":{"name":"cua","arguments":{"method":"getApp","params":{}},"content":[{"type":"text","text":"{\"appHandle\":\"BD22:app:3\",\"name\":\"企业微信\",\"bundleId\":\"com.tencent.WeWorkMac\"}"}]}}"#;
+        let list_apps = r#"{"type":"tool/ptc-dispatch","seq":2,"time":2,"data":{"name":"cua","arguments":{"method":"listApps","params":{}},"content":[{"type":"text","text":"[{\"name\":\"企业微信\",\"bundleId\":\"com.other\",\"pid\":111},{\"name\":\"企业微信\",\"bundleId\":\"com.tencent.WeWorkMac\",\"pid\":222}]"}]}}"#;
+        let click = r#"{"type":"tool/ptc-dispatch","seq":3,"time":3,"data":{"name":"cua","arguments":{"method":"click","params":{"appHandle":"BD22:app:3","x":10,"y":20}}}}"#;
+        assert_eq!(parse_many(&[get_app, list_apps, click])[0].pid, Some(222));
     }
 
     #[test]
