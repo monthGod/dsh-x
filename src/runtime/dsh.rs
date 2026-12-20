@@ -28,7 +28,7 @@ fn data_dir() -> std::path::PathBuf {
 }
 
 /// 记下自己拉起的 dsh pid + 端口。崩溃/强杀之后壳没了、dsh 还在（setsid），
-/// 下一次启动靠这个文件把它认回来，才能拿到新 token。
+/// 这时 port 上是个要 token 的 HTTP 服务，得能认回来（见 our_dsh_on_port）。
 pub fn write_pidfile(pid: i32, port: u16) {
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -39,34 +39,74 @@ pub fn remove_pidfile() {
     let _ = std::fs::remove_file(data_dir().join("dsh.pid"));
 }
 
-pub fn read_pidfile() -> Option<(i32, u16)> {
-    let s = std::fs::read_to_string(data_dir().join("dsh.pid")).ok()?;
-    let mut it = s.split_whitespace();
-    let pid: i32 = it.next()?.parse().ok()?;
-    let port: u16 = it.next()?.parse().ok()?;
-    Some((pid, port))
+/// 端口上的监听者是不是「本 App 拉起的」dsh：`--patch` 指向本 App 数据目录。
+/// 只比 `dsh` + `--port` 不够——用户自己 `dsh web --port 3380` 的话，
+/// 杀掉它是越权；而本 App 起的必须能认回来，否则就留下占端口的孤儿。
+fn is_our_dsh(cmdline: &str, port: u16) -> bool {
+    cmdline.contains("dsh")
+        && cmdline.contains(&format!("--port {port}"))
+        && cmdline.contains("dsh-x")
 }
 
-/// 这个 pid 还活着，且命令行确实是监听该端口的 dsh（避免杀错人）
-pub fn still_ours(pid: i32, port: u16) -> bool {
-    let out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let cmd = String::from_utf8_lossy(&o.stdout);
-            cmd.contains("dsh") && cmd.contains(&format!("--port {port}"))
+/// 找占用端口的、本 App 遗留的 dsh（崩溃 / 强杀后 setsid 的进程还在）
+pub fn our_dsh_on_port(port: u16) -> Option<i32> {
+    let out = Command::new("lsof")
+        .args(["-nP", &format!("-tiTCP:{port}"), "-sTCP:LISTEN"])
+        .output()
+        .ok()?;
+    for pid in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+        let pid: i32 = pid.parse().ok()?;
+        let cmdline = Command::new("ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        if is_our_dsh(&cmdline, port) {
+            return Some(pid);
         }
-        _ => false,
     }
+    None
+}
+
+/// 回收本 App 遗留的 dsh：杀进程组并等端口真正释放。
+/// 只动确认是本 App 起的那个（见 `is_our_dsh`），用户自己的 dsh 不碰。
+pub fn reclaim_our_port(port: u16) -> bool {
+    let Some(pid) = our_dsh_on_port(port) else {
+        return false;
+    };
+    eprintln!("[dsh-x] 回收本 App 遗留的 dsh pid={pid}（端口 {port}）");
+    kill_group(pid);
+    for round in 0..2 {
+        for _ in 0..60 {
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                remove_pidfile();
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if round == 0 {
+            // 6s 还不放开端口：不理会 SIGTERM，直接 SIGKILL 再来一轮
+            eprintln!("[dsh-x] pid={pid} 未在 6s 内退出，SIGKILL");
+            unsafe {
+                if libc::kill(-pid, libc::SIGKILL) != 0 {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// 杀掉整个进程组（我们 spawn 时 setsid，pgid = pid）
 pub fn kill_group(pid: i32) {
     unsafe {
-        libc::kill(-pid, libc::SIGTERM);
+        // 我们 spawn 时 setsid，pgid == pid；但如果是别的途径留下的（setsid 失败
+        // 过、或终端里手动起的），进程组就不存在，此时退回单杀，否则「回收」只
+        // 是打了条日志、孤儿照样占着端口。
+        if libc::kill(-pid, libc::SIGTERM) != 0 {
+            libc::kill(pid, libc::SIGTERM);
+        }
     }
 }
 

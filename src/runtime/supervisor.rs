@@ -99,20 +99,33 @@ fn run(
             if dsh::needs_auth(base) {
                 // 先看是不是上次我们拉起的 dsh 遗留（崩溃/强杀后 setsid 的进程还在）。
                 // 是的话认回来杀掉重拉，否则用户会卡在一个永远拿不到 token 的死局里。
-                let reclaimed = match dsh::read_pidfile() {
-                    Some((pid, pport)) if pport == port && dsh::still_ours(pid, port) => {
-                        status(proxy, format!("回收上次遗留的 dsh pid={pid}"));
+                // 认「端口上正在跑的是不是本 App 的 dsh」，而不是信 pidfile：
+                // pidfile 在强杀 / 退出竞态里会指到早就没了的 pid，于是每次都
+                // 卡成 auth_required，还把这个能认回来的 dsh 留成孤儿。
+                let reclaimed = match dsh::our_dsh_on_port(port) {
+                    Some(pid) => {
+                        status(proxy, format!("回收本 App 遗留的 dsh pid={pid}"));
                         dsh::kill_group(pid);
-                        // 等端口真正释放
-                        for _ in 0..40 {
+                        // SIGTERM 之后等它真的放开端口；还不放就 SIGKILL
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        loop {
                             if dsh::probe(base) == dsh::Probe::Refused {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(250));
+                            if Instant::now() >= deadline {
+                                status(proxy, format!("pid={pid} 不退，SIGKILL"));
+                                unsafe {
+                                    libc::kill(-pid, libc::SIGKILL);
+                                }
+                                std::thread::sleep(Duration::from_millis(400));
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(200));
                         }
+                        dsh::remove_pidfile();
                         dsh::probe(base) == dsh::Probe::Refused
                     }
-                    _ => false,
+                    None => false,
                 };
                 if !reclaimed {
                     return Err(Failure::new(

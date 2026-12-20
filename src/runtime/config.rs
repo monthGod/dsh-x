@@ -8,6 +8,8 @@ use std::path::PathBuf;
 pub struct Config {
     /// dsh web 监听端口
     pub port: u16,
+    /// 期望端口（被占就往上找；回收自己的遗留 dsh 后回到它）
+    pub preferred_port: u16,
     /// 绑定地址（DSH_X_HOST）：要给局域网/远程访问就填本机网卡的具体 IP。
     /// dsh 拒绝通配地址，0.0.0.0 无效，必须是 192.168.x.x 这类字面量。
     pub host: Option<String>,
@@ -43,6 +45,7 @@ impl Config {
         let port = pick_port(preferred);
         Self {
             port,
+            preferred_port: preferred,
             host: std::env::var("DSH_X_HOST").ok().filter(|s| !s.is_empty()),
             bin: std::env::var("DSH_X_BIN").ok().filter(|s| !s.is_empty()),
             // 界面关掉 1 分钟后进入"非活跃"：页面进程结束，dsh 照跑，远程照通。
@@ -56,6 +59,13 @@ impl Config {
             autoshow_secs: env_u64("DSH_X_AUTOSHOW_SECS"),
             metrics: std::env::var("DSH_X_METRICS").is_ok(),
         }
+    }
+
+    /// 拿到单实例锁后再调：先回收本 App 遗留的 dsh（它占着首选端口、且 token
+    /// 拿不回来），再重新挑端口，避免端口每次启动往上漂。
+    pub fn reclaim_and_repick(&mut self) {
+        crate::runtime::dsh::reclaim_our_port(self.preferred_port);
+        self.port = pick_port(self.preferred_port);
     }
 
     pub fn base(&self) -> String {

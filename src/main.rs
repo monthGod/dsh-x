@@ -59,6 +59,8 @@ pub enum UserEvent {
     DumpLights,
     /// 网页要求双击缩放
     ZoomWindow,
+    /// 托盘点击之后补弹下拉（等窗口聚焦落定再弹，否则菜单会被激活顺手关掉）
+    TrayMenu,
     /// 错误页点了重试
     Retry,
     /// 页面里的刷新按钮 / Cmd+R
@@ -177,7 +179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     init_logging();
 
-    let cfg = Config::from_env();
+    let mut cfg = Config::from_env();
 
     // 先记下系统里已有的页面进程，之后只统计我们自己新起的
     metrics::snapshot_baseline();
@@ -191,6 +193,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
+
+    // 单实例锁拿到之后再回收：否则第二个实例会把正在服务用户的那个 dsh 杀掉。
+    // 遗留 dsh 占着首选端口时认回来，端口就不会每次启动往上漂。
+    cfg.reclaim_and_repick();
 
     // App Nap 会让隐藏态定时器失效（P0 实测），必须显式禁用
     begin_activity();
@@ -415,6 +421,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
                 UserEvent::AuthProbe(false) => eprintln!("[dsh-x] 复用成功（无需认证）"),
+                #[cfg(target_os = "macos")]
+                UserEvent::TrayMenu => crate::platform::mac::pop_menu(),
                 UserEvent::HibernateClear => shell.clear_bfcache(),
                 UserEvent::Sleeped => shell.show_sleep(),
                 UserEvent::RendererDead => shell.on_renderer_dead(),
@@ -464,6 +472,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("[dsh-x] {} Show 事件", stamp());
                     hibernate_at = None;
                     shell.wake(&proxy);
+                    // 托盘点击：窗口聚焦之后再补弹下拉。用「延迟再发一个事件」
+                    // 而不是直接调：菜单要在「窗口变 key」这一轮结束之后才弹，
+                    // 否则 AppKit 激活窗口时顺手就把菜单收掉了。
+                    #[cfg(target_os = "macos")]
+                    if crate::platform::mac::take_pending_menu() {
+                        let p2 = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            let _ = p2.send_event(UserEvent::TrayMenu);
+                        });
+                    }
                 }
                 UserEvent::AutoHide => {
                     eprintln!("[dsh-x] {} AutoHide 事件", stamp());
