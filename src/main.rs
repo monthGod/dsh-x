@@ -1,4 +1,4 @@
-//! dsh-x：dsh 的极简 macOS 外壳。
+//! DSH X：dsh 的极简 macOS 外壳（内部 crate 名 `dshx`）。
 //!
 //! 设计目标只有一个：**打包后内存低**。为此：
 //!   - 不用 Tauri / Electron，直接 wry + tao，壳进程 24–30MB、二进制 1MB；
@@ -6,13 +6,15 @@
 //!   - 隐藏 → 卸页面（WebKit 随后把 WebContent 从 300–450MB 还到 55–70MB）；
 //!   - 再久 → 停掉 dsh 进程组（省 115–350MB），唤醒时重新拉起。
 //!
-//! 环境变量：DSH_X_PORT / DSH_X_BIN / DSH_X_HIBERNATE_SECS / DSH_X_SUSPEND_SECS
-//!          / DSH_X_HEALTH_SECS / DSH_X_DEVTOOLS / DSH_X_STATIC
-//!          / DSH_X_LOG（=0 关日志落盘） / DSH_X_DEBUG（=1 打高频调试日志）
+//! 环境变量：DSH_X_PORT / DSH_X_BIN（旧名 DSH_BIN）/ DSH_X_HIBERNATE_SECS /
+//!          DSH_X_HEALTH_SECS / DSH_X_DEVTOOLS / DSH_X_STATIC / DSH_X_LOG（=0 关日志落盘）
+//!          / DSH_X_DEBUG（=1 打高频调试日志）；完整表见 README §10
 
 mod app;
 mod platform;
-mod runtime;
+mod cua;
+mod host;
+mod preview;
 mod support;
 
 use std::os::unix::io::AsRawFd;
@@ -24,8 +26,8 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 
 use app::{chrome, menu, tray, App};
-use runtime::config::Config;
-use runtime::{dsh, embed, supervisor};
+use host::config::Config;
+use host::{bin, embed, port, supervisor};
 use support::errors::Failure;
 use support::metrics;
 
@@ -49,8 +51,6 @@ pub enum UserEvent {
     AuthProbe(bool),
     /// 休眠第二步：清 bfcache
     HibernateClear,
-    /// 休眠第二步之后：换成可见的「已休眠」占位页
-    Sleeped,
     /// 渲染进程看门狗报死
     RendererDead,
     /// 网页要求拖动窗口（顶部留白带按下）
@@ -66,13 +66,15 @@ pub enum UserEvent {
     /// 页面里的刷新按钮 / Cmd+R
     Reload,
     /// 「系统权限」页里的 CUA 授权助手动作
-    Cua(runtime::cua::CuaCmd),
+    Cua(cua::helper::CuaCmd),
     /// 托盘/Dock 要求显示
     Show,
     /// 退出
     Quit,
     /// CUA 动作（后台解析会话日志得来的，用于左上角预览浮窗）
-    CuaPreview(runtime::cua_feed::CuaEvent),
+    CuaPreview(cua::feed::CuaEvent),
+    /// 「复制远程访问链接」失败后 3 秒恢复菜单项
+    CopyUrlRestore,
     /// 仅测试用：自动隐藏
     AutoHide,
 }
@@ -93,7 +95,7 @@ extern "C" fn on_exit_signal(_sig: libc::c_int) {
             libc::kill(-pgid, libc::SIGTERM);
         }
     }
-    dsh::remove_pidfile();
+    port::clear_record();
     unsafe { libc::_exit(0) };
 }
 
@@ -108,11 +110,11 @@ fn install_exit_signal_handlers() {
 /// `DSH_X_DEBUG=1` 时把 IPC 探测之类的高频日志也打出来（默认静默，避免刷屏）。
 /// 左上角 CUA 预览浮窗开关（`DSH_X_PREVIEW=0` 关掉）。
 pub fn preview_enabled() -> bool {
-    std::env::var("DSH_X_PREVIEW").map(|v| v != "0").unwrap_or(true)
+    crate::support::env::flag_or("DSH_X_PREVIEW", true)
 }
 
 pub fn debug() -> bool {
-    std::env::var("DSH_X_DEBUG").map(|v| v != "0").unwrap_or(false)
+    crate::support::env::flag("DSH_X_DEBUG")
 }
 
 pub fn stamp() -> String {
@@ -120,29 +122,32 @@ pub fn stamp() -> String {
     format!("+{:>6}ms", start.elapsed().as_millis())
 }
 
-/// 把 stdout/stderr 落到 `~/Library/Logs/DSH X/dsh-x.log`。
+/// 把 stdout/stderr 落到 `paths::log_file()`（`~/Library/Logs/DSH X/DSH X.log`）。
 ///
 /// 从 Finder / Dock 双击启动没有终端，出问题（比如 dsh 找不到 node 直接 127）
-/// 只能靠这个文件排查。超过 2MB 轮转成 `dsh-x.log.1`，只保留一份旧的。
+/// 只能靠这个文件排查。超过 2MB 轮转成 `DSH X.log.1`，只保留一份旧的。
 /// `DSH_X_LOG=0` 可以关掉。
 fn init_logging() {
     use std::os::unix::io::AsRawFd;
 
-    if std::env::var("DSH_X_LOG").map(|v| v == "0").unwrap_or(false) {
+    if !crate::support::env::flag_or("DSH_X_LOG", true) {
         return;
     }
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+    let Some(dir) = crate::support::paths::log_dir() else {
         return;
     };
-    let dir = home.join("Library/Logs/DSH X");
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let path = dir.join("dsh-x.log");
+    let Some(path) = crate::support::paths::log_file() else {
+        return;
+    };
     const LIMIT: u64 = 2 * 1024 * 1024;
     let too_big = std::fs::metadata(&path).map(|m| m.len() > LIMIT).unwrap_or(false);
     if too_big {
-        let _ = std::fs::rename(&path, dir.join("dsh-x.log.1"));
+        if let Some(rotated) = crate::support::paths::log_rotated() {
+            let _ = std::fs::rename(&path, rotated);
+        }
     }
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
@@ -166,13 +171,13 @@ fn init_logging() {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 自检入口：只验内置插件的安装逻辑，不开窗口
-    if let Some(target) = std::env::var_os("DSH_X_EMBED_TEST") {
-        embed::run_self_test(&target.to_string_lossy());
+    if let Some(target) = crate::support::env::opt("DSH_X_EMBED_TEST") {
+        embed::run_self_test(&target);
     }
     // 自检入口：只验 dsh 可执行文件的解析（模拟 Finder 的窄 PATH）
-    if std::env::var_os("DSH_X_RESOLVE_TEST").is_some() {
+    if crate::support::env::flag("DSH_X_RESOLVE_TEST") {
         eprintln!("[resolve-test] PATH = {:?}", std::env::var("PATH").unwrap_or_default());
-        match dsh::resolve_dsh(None) {
+        match bin::resolve_dsh(None) {
             Some(p) => {
                 println!("[resolve-test] 找到 {}", p.display());
                 std::process::exit(0);
@@ -185,18 +190,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 自检入口：把会话日志里的 CUA 动作解析出来打一遍（不开窗口）
-    if std::env::var_os("DSH_X_PREVIEW_DUMP").is_some() {
-        match runtime::cua_feed::newest_session_file() {
+    if crate::support::env::flag("DSH_X_PREVIEW_DUMP") {
+        match cua::feed::newest_session_file() {
             Some(p) => {
                 eprintln!("[preview-dump] {}", p.display());
-                runtime::cua_feed::dump(&p, 20);
+                cua::feed::dump(&p, 20);
             }
             None => eprintln!("[preview-dump] 没有活跃会话"),
         }
         std::process::exit(0);
     }
 
+    // 自检入口：只验端口认领「只认 dsh.pid/dsh.port 记录」（会起 nc 监听，
+    // 用临时 HOME 跑，别指向真实数据目录：见 scripts/port-selftest.sh）
+    if crate::support::env::flag("DSH_X_PORT_TEST") {
+        port::selftest();
+        std::process::exit(0);
+    }
+
     init_logging();
+
+    // 一次性把 `Application Support/dsh-x` 迁到 `Application Support/DSH X`。
+    // 必须在任何 `paths::data_dir()` 读写之前（Config::from_env 就会读）。
+    crate::support::paths::migrate_legacy_data_dir();
+
+    // CUA helper：清掉早期 pin 路径留下的副本，再把当前状态写进日志
+    // （「系统权限」页/诊断读的是同一份 `helper::status()`）。
+    cua::helper::cleanup_legacy_pin();
+    cua::helper::status().log();
 
     let mut cfg = Config::from_env();
 
@@ -207,8 +228,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _lock = match single_instance(&cfg) {
         Some(l) => l,
         None => {
-            eprintln!("[dsh-x] 已有实例在运行，激活它");
-            activate_existing(&cfg);
+            eprintln!("[DSH X] 已有实例在运行，激活它");
+            activate_existing();
             return Ok(());
         }
     };
@@ -226,7 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = PROXY.set(proxy.clone());
 
     let window = WindowBuilder::new()
-        .with_title("dsh-x")
+        .with_title("DSH X")
         .with_inner_size(LogicalSize::new(1200.0, 800.0))
         .with_min_inner_size(LogicalSize::new(640.0, 400.0))
         .build(&event_loop)?;
@@ -267,7 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         use tao::platform::macos::WindowExtMacOS;
         let ns = shell.window.ns_window() as *mut objc2::runtime::AnyObject;
         if preview_enabled() {
-            app::preview::Preview::new(ns)
+            preview::Preview::new(ns)
         } else {
             None
         }
@@ -280,10 +301,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 调试用：`DSH_X_PREVIEW_PID=1234` 直接锁定一个进程看实时画面
     #[cfg(target_os = "macos")]
     if let Some(pv) = preview.as_mut() {
-        if let Some(p) = std::env::var("DSH_X_PREVIEW_PID")
-            .ok()
-            .and_then(|v| v.parse::<i32>().ok())
-        {
+        if let Some(p) = crate::support::env::num::<i32>("DSH_X_PREVIEW_PID") {
             pv.set_live(Some(p));
             preview_at = pv.next_tick();
         }
@@ -291,14 +309,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 自检：把会话日志里最后一条带图的动作回放进浮窗（不依赖真实 cua 调用）
     #[cfg(target_os = "macos")]
-    if preview.is_some() && std::env::var_os("DSH_X_PREVIEW_DEMO").is_some() {
+    if preview.is_some() && crate::support::env::flag("DSH_X_PREVIEW_DEMO") {
         let p = proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(2));
-            let Some(path) = runtime::cua_feed::newest_session_file() else {
+            let Some(path) = cua::feed::newest_session_file() else {
                 return;
             };
-            let evs = runtime::cua_feed::replay_last(&path, 400);
+            let evs = cua::feed::replay_last(&path, 400);
             let pick = evs
                 .iter()
                 .rev()
@@ -306,7 +324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .cloned()
                 .or_else(|| evs.last().cloned());
             if let Some(ev) = pick {
-                eprintln!("[dsh-x] demo 回放: {}", ev.title);
+                eprintln!("[DSH X] demo 回放: {}", ev.title);
                 let _ = p.send_event(UserEvent::CuaPreview(ev));
             }
         });
@@ -316,7 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if preview.is_some() {
         let p = proxy.clone();
         std::thread::spawn(move || {
-            let mut feed = runtime::cua_feed::Feed::new();
+            let mut feed = cua::feed::Feed::new();
             loop {
                 std::thread::sleep(Duration::from_millis(300));
                 for ev in feed.poll() {
@@ -339,11 +357,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 启动流程：静态模式下只量基线，不拉 dsh
     if shell.cfg.static_mode {
-        eprintln!("[dsh-x] static mode：不启动 dsh");
+        eprintln!("[DSH X] static mode：不启动 dsh");
     } else {
         // 打包成 .app 时自带插件：profile 里没有才装，装不下就算了，不能挡住启动
         if let Some(msg) = embed::prepare("web") {
-            eprintln!("[dsh-x] {msg}");
+            eprintln!("[DSH X] {msg}");
         }
         supervisor::start(
             shell.cfg.port,
@@ -365,7 +383,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut watch_at = Some(Instant::now() + Duration::from_secs(20));
     let watch_interval = Duration::from_secs(20);
 
-    println!("[dsh-x] pid={} base={}", std::process::id(), shell.base());
+    println!("[DSH X] pid={} base={}", std::process::id(), shell.base());
 
     #[cfg(target_os = "macos")]
     {
@@ -373,19 +391,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let wk = objc2::rc::Retained::as_ptr(&shell.webview.webview()) as *const _ as *mut std::ffi::c_void;
         metrics::set_webview(wk);
         if let Some(pid) = metrics::page_pid_from_webview(wk) {
-            eprintln!("[dsh-x] page pid={pid}");
+            eprintln!("[DSH X] page pid={pid}");
             metrics::set_page_pid(pid);
         }
         // 环境变量开头的默认值：DSH_X_DEVTOOLS / DSH_X_DEV 给了就先生效，
         // 之后仍可用「工具 → 开发者」随时勾掉。
-        if cfg.devtools || std::env::var_os("DSH_X_DEV").is_some() {
+        if cfg.devtools || crate::support::env::flag("DSH_X_DEV") {
             platform::devtools::set_enabled(true);
             menu::set_dev_checked(true);
         }
     }
 
     // 探针：打印 WKWebView 上哪些私有 selector 可用（研究用，DSH_X_PROBE=1）
-    if std::env::var("DSH_X_PROBE").is_ok() {
+    if crate::support::env::flag("DSH_X_PROBE") {
         #[cfg(target_os = "macos")]
         unsafe {
             use wry::WebViewExtMacOS;
@@ -417,7 +435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let p = proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(secs));
-            eprintln!("[dsh-x] auto-hide after {secs}s");
+            eprintln!("[DSH X] auto-hide after {secs}s");
             let _ = p.send_event(UserEvent::AutoHide);
         });
     }
@@ -425,7 +443,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let p = proxy.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(secs));
-            eprintln!("[dsh-x] auto-show after {secs}s");
+            eprintln!("[DSH X] auto-show after {secs}s");
             let _ = p.send_event(UserEvent::Show);
         });
     }
@@ -433,7 +451,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let port = shell.cfg.port;
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(10));
-            eprintln!("[dsh-x] {}", metrics::sample(port));
+            eprintln!("[DSH X] {}", metrics::sample(port));
         });
     }
 
@@ -453,7 +471,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !health_started {
                         health_started = true;
                         supervisor::start_health(
-                            shell.cfg.port,
+                            shell.base(),
                             Duration::from_secs(shell.cfg.health_secs),
                             proxy.clone(),
                         );
@@ -466,22 +484,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     shell.show_error(f);
                 }
-                UserEvent::Status(s) => eprintln!("[dsh-x] {s}"),
+                UserEvent::Status(s) => eprintln!("[DSH X] {s}"),
                 UserEvent::Reusing => {
-                    eprintln!("[dsh-x] 复用已存在的 dsh");
+                    eprintln!("[DSH X] 复用已存在的 dsh");
                     shell.reuse_mode = true;
                 }
                 UserEvent::Spawning => {
-                    eprintln!("[dsh-x] 正在拉起 dsh");
+                    eprintln!("[DSH X] 正在拉起 dsh");
                     shell.reuse_mode = false;
                 }
-                UserEvent::Waiting => eprintln!("[dsh-x] dsh 已监听，等待 token"),
+                UserEvent::Waiting => eprintln!("[DSH X] dsh 已监听，等待 token"),
                 UserEvent::PageLoaded(url) => {
-                    // 只对「真的加载了本地服务页面」的完成事件做认证探测；
-                    // 我们自己的占位页（about:/data:）也会触发 PageLoaded。
-                    let is_local_http = url.starts_with("http://127.0.0.1")
-                        || url.starts_with("http://localhost");
-                    if shell.reuse_mode && is_local_http && !url.contains("token=") {
+                    // 只对「真的加载了我们自己服务的页面」的完成事件做认证探测；
+                    // 占位页（about:/data:）也会触发 PageLoaded，不能拿来当探测对象
+                    // （会把待探测的机会白白用掉），所以还要求是 http(s)。
+                    let is_internal = app::is_internal(&url, shell.cfg.host.as_deref());
+                    let is_http = url.starts_with("http://") || url.starts_with("https://");
+                    if shell.reuse_mode && is_internal && is_http && !url.contains("token=") {
                         shell.probe_auth(&proxy);
                     }
                     // 页面起来之后 WKContentView 才建出来，这时才谈得上改右键菜单
@@ -491,17 +510,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pv.reassert();
                     }
                     #[cfg(target_os = "macos")]
-                    if is_local_http {
+                    if is_internal {
                         use tao::platform::macos::WindowExtMacOS;
                         let ns = shell.window.ns_window() as *mut objc2::runtime::AnyObject;
                         chrome::strip_context_menu_reload(ns);
                     }
                 }
                 UserEvent::AuthProbe(true) => {
-                    eprintln!("[dsh-x] 复用失败（页面要求认证），改为自己拉起 dsh");
-                    // 端口上如果蹲着一个孤儿 dsh，先回收（只杀确认是 dsh 的）
-                    if dsh::reclaim_port(shell.cfg.port) {
-                        eprintln!("[dsh-x] 已回收端口上的旧 dsh");
+                    eprintln!("[DSH X] 复用失败（页面要求认证），改为自己拉起 dsh");
+                    // 端口上如果蹲着一个孤儿 dsh，先回收（只杀 dsh.pid/dsh.port
+                    // 记录在案、且正在监听该端口的进程）
+                    if port::reclaim_our_port(shell.cfg.port) {
+                        eprintln!("[DSH X] 已回收端口上的旧 dsh");
                     }
                     shell.show_loading();
                     supervisor::start(
@@ -512,22 +532,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         proxy.clone(),
                     );
                 }
-                UserEvent::AuthProbe(false) => eprintln!("[dsh-x] 复用成功（无需认证）"),
+                UserEvent::AuthProbe(false) => eprintln!("[DSH X] 复用成功（无需认证）"),
                 #[cfg(target_os = "macos")]
                 UserEvent::TrayMenu => crate::platform::mac::pop_menu(),
                 UserEvent::HibernateClear => shell.clear_bfcache(),
-                UserEvent::Sleeped => shell.show_sleep(),
                 UserEvent::RendererDead => shell.on_renderer_dead(),
                 // 网页里按下顶部留白带/标题区：交给系统做原生拖动。
                 // WKWebView 不实现 -webkit-app-region，只能这样补。
                 UserEvent::DragWindow => {
                     if let Err(e) = shell.window.drag_window() {
-                        eprintln!("[dsh-x] 拖动窗口失败: {e}");
+                        eprintln!("[DSH X] 拖动窗口失败: {e}");
                     }
                 }
                 UserEvent::DumpLights => {
                     chrome::dump_traffic_lights(&shell.window, "3s复查");
-                    if std::env::var_os("DSH_X_DEBUG_CHROME").is_some() {
+                    if crate::support::env::flag("DSH_X_DEBUG_CHROME") {
                         #[cfg(target_os = "macos")]
                         chrome::dump_hierarchy(&shell.window);
                         #[cfg(target_os = "macos")]
@@ -539,7 +558,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shell.window.set_maximized(!maximized);
                 }
                 UserEvent::Retry => {
-                    eprintln!("[dsh-x] 用户点重试");
+                    eprintln!("[DSH X] 用户点重试");
                     shell.renderer_retried = false;
                     shell.show_loading();
                     supervisor::start(
@@ -552,16 +571,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 UserEvent::Reload => {
                     // 页面自己刷新一次就够了，不重建 webview（重建必泄漏 WebContent 进程）
-                    eprintln!("[dsh-x] 用户点刷新");
+                    eprintln!("[DSH X] 用户点刷新");
                     if let Err(e) = shell.webview.reload() {
-                        eprintln!("[dsh-x] 刷新失败: {e}");
+                        eprintln!("[DSH X] 刷新失败: {e}");
                     }
                 }
                 UserEvent::Cua(cmd) => {
-                    runtime::cua::handle(&shell.webview, cmd);
+                    cua::helper::handle(&shell.webview, cmd);
                 }
                 UserEvent::Show => {
-                    eprintln!("[dsh-x] {} Show 事件", stamp());
+                    eprintln!("[DSH X] {} Show 事件", stamp());
                     hibernate_at = None;
                     shell.wake(&proxy);
                     // 托盘点击：窗口聚焦之后再补弹下拉。用「延迟再发一个事件」
@@ -585,7 +604,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pv.on_event(&ev);
                         // B：切到「实时抓这个 pid 的应用画面」。
                         // 日志里翻出来的旧事件可能指向已经退出的进程，先探活。
-                        if app::preview::live_enabled() {
+                        if preview::live_enabled() {
                             if let Some(pid) = ev.pid.filter(|p| unsafe {
                                 libc::kill(*p, 0) == 0
                             }) {
@@ -596,8 +615,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let _ = &ev;
                 }
+                UserEvent::CopyUrlRestore => menu::restore_copy_item(),
                 UserEvent::AutoHide => {
-                    eprintln!("[dsh-x] {} AutoHide 事件", stamp());
+                    eprintln!("[DSH X] {} AutoHide 事件", stamp());
                     shell.hide();
                     if let Some(pv) = preview.as_mut() {
                         pv.hide_now();
@@ -629,7 +649,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !shell.window.is_visible() {
                     return;
                 }
-                eprintln!("[dsh-x] {} 关窗 -> 隐藏", stamp());
+                eprintln!("[DSH X] {} 关窗 -> 隐藏", stamp());
                 shell.hide();
                 if let Some(pv) = preview.as_mut() {
                     pv.hide_now();
@@ -639,7 +659,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // 点 Dock 图标 → 恢复
             Event::Reopen { .. } => {
-                eprintln!("[dsh-x] {} Reopen 事件", stamp());
+                eprintln!("[DSH X] {} Reopen 事件", stamp());
                 hibernate_at = None;
                 shell.wake(&proxy);
             }
@@ -655,7 +675,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 shell.wake(&proxy);
                             }
                             tray::TrayAction::Quit => {
-                                eprintln!("[dsh-x] {} 托盘退出", stamp());
+                                eprintln!("[DSH X] {} 托盘退出", stamp());
                                 // 先收掉 dsh 子进程组再退：直接从菜单退不能
                                 // 依赖 tao 的下一次循环，隐藏状态下也保证干净退出
                                 supervisor::stop();
@@ -681,7 +701,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if ev.id.0 == menu::DEV_LOG {
                         platform::devtools::open_log();
                     } else if ev.id.0 == menu::DEV_DIAG {
-                        platform::devtools::copy_diagnostics();
+                        platform::devtools::copy_diagnostics(crate::host::auth::saved_url().as_deref());
                     }
                 }
 
@@ -722,7 +742,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             Event::LoopDestroyed => {
-                eprintln!("[dsh-x] loop destroyed");
+                eprintln!("[DSH X] loop destroyed");
                 supervisor::stop();
             }
             _ => {}
@@ -737,7 +757,7 @@ fn single_instance(cfg: &Config) -> Option<std::fs::File> {
     use std::fs::OpenOptions;
 
     let _ = std::fs::create_dir_all(&cfg.data_dir);
-    let path = cfg.data_dir.join("instance.lock");
+    let path = crate::support::paths::instance_lock();
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -750,13 +770,17 @@ fn single_instance(cfg: &Config) -> Option<std::fs::File> {
         return None;
     }
     // 记下 pid，供后来者激活我们
-    let _ = std::fs::write(cfg.data_dir.join("instance.pid"), std::process::id().to_string());
+    crate::support::fsx::atomic_write(
+        &crate::support::paths::instance_pid(),
+        std::process::id().to_string().as_bytes(),
+        None,
+    );
     Some(file)
 }
 
 /// 把已有实例叫到前台（NSRunningApplication activate）
-fn activate_existing(cfg: &Config) {
-    let Ok(s) = std::fs::read_to_string(cfg.data_dir.join("instance.pid")) else {
+fn activate_existing() {
+    let Ok(s) = std::fs::read_to_string(crate::support::paths::instance_pid()) else {
         return;
     };
     let Ok(pid) = s.trim().parse::<i32>() else { return };
@@ -784,7 +808,7 @@ fn begin_activity() {
     ACTIVITY.get_or_init(|| unsafe {
         let cls = objc2::class!(NSProcessInfo);
         let info: *mut AnyObject = objc2::msg_send![cls, processInfo];
-        let reason = NSString::from_str("dsh-x lifecycle timers must not be throttled");
+        let reason = NSString::from_str("DSH X lifecycle timers must not be throttled");
         // NSActivityUserInitiatedAllowingIdleSystemSleep
         let opts: usize = 0x00FF_FFFF;
         let token: *mut AnyObject =

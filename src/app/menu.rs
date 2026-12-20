@@ -13,7 +13,13 @@ thread_local! {
     /// 「开发者功能」的勾选状态由我们自己维护，要留着句柄才能改；
     /// 检查器那一项跟着一起变灰/可用，所以两个句柄都存下来。
     static DEV_ITEMS: RefCell<Option<(CheckMenuItem, MenuItem)>> = const { RefCell::new(None) };
+    /// 「复制远程访问链接」：失败时临时置灰并改写标题，几秒后恢复。
+    static COPY_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
 }
+
+/// 正常标题 / 不可用时的标题（失败反馈靠它，几秒后恢复）
+const COPY_TITLE: &str = "复制远程访问链接";
+const COPY_UNAVAILABLE: &str = "复制远程访问链接（当前不可用）";
 
 /// 建菜单并挂到 NSApp，返回值的生命周期要活到进程结束
 pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
@@ -50,7 +56,8 @@ pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
 
     // 远程访问要用带 token 的完整链接，放在这里一键复制
     let tools = Submenu::new("工具", true);
-    let copy_url = MenuItem::with_id(COPY_REMOTE_URL, "复制远程访问链接", true, None);
+    let copy_url = MenuItem::with_id(COPY_REMOTE_URL, COPY_TITLE, true, None);
+    COPY_ITEM.with(|c| *c.borrow_mut() = Some(copy_url.clone()));
 
     // 开发者功能：默认关闭（inspector 会常驻对象，和「低内存」目标冲突），
     // 勾选后立刻对宿主页和现存 guest 生效，不用重启。
@@ -86,7 +93,7 @@ pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
     // 「显示/退出」，实测表现就是点托盘退出毫无反应。所有菜单事件统一由
     // 主循环的 dispatch_menu_event 处理。
 
-    eprintln!("[dsh-x] menu installed");
+    eprintln!("[DSH X] menu installed");
     Ok(menu)
 }
 
@@ -114,7 +121,7 @@ pub fn set_dev_checked(on: bool) {
 
 /// 复制远程访问链接（由主循环在收到对应菜单事件时调用）
 pub fn copy_remote_url() {
-    match crate::runtime::dsh::saved_url() {
+    match crate::host::auth::saved_url() {
         Some(url) => {
             let mut c = std::process::Command::new("pbcopy")
                 .stdin(std::process::Stdio::piped())
@@ -124,8 +131,44 @@ pub fn copy_remote_url() {
                 use std::io::Write;
                 let _ = child.stdin.as_mut().map(|w| w.write_all(url.as_bytes()));
             }
-            eprintln!("[dsh-x] 已复制远程访问链接");
+            eprintln!("[DSH X] 已复制远程访问链接");
         }
-        None => eprintln!("[dsh-x] 还没有链接可复制（dsh 未起来？）"),
+        None => {
+            eprintln!("[DSH X] 还没有链接可复制（dsh 未起来？）");
+            mark_copy_unavailable();
+        }
     }
+}
+
+/// 失败反馈：置灰 + 标题追加「（当前不可用）」+ 一次系统提示音，3 秒后恢复。
+///
+/// 不用 NSAlert：这里只是一次「点了没成功」，弹窗要用户再点一下才能消掉，
+/// 比菜单项自己说明更打断。恢复由主循环的 `UserEvent::CopyUrlRestore` 做，
+/// 不在这里 sleep 阻塞 UI 线程。
+fn mark_copy_unavailable() {
+    let item = COPY_ITEM.with(|c| c.borrow().clone());
+    let Some(item) = item else {
+        return;
+    };
+    item.set_text(COPY_UNAVAILABLE);
+    item.set_enabled(false);
+    eprintln!("[DSH X] 复制链接菜单项置灰（3s 后恢复）");
+    objc2_app_kit::NSBeep();
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        if let Some(p) = crate::proxy() {
+            let _ = p.send_event(crate::UserEvent::CopyUrlRestore);
+        }
+    });
+}
+
+/// 恢复「复制远程访问链接」的标题与可用性（主循环收到延迟事件后调用）。
+pub fn restore_copy_item() {
+    COPY_ITEM.with(|c| {
+        if let Some(item) = c.borrow().as_ref() {
+            item.set_text(COPY_TITLE);
+            item.set_enabled(true);
+            eprintln!("[DSH X] 复制链接菜单项已恢复");
+        }
+    });
 }

@@ -52,10 +52,10 @@ pub fn handle(webview: &wry::WebView, cmd: CuaCmd) {
             };
             let js = format!(
                 "window.__dshxCuaPath && window.__dshxCuaPath({});",
-                crate::app::chrome::js_str(&text)
+                crate::support::js::js_str(&text)
             );
             if let Err(e) = webview.evaluate_script(&js) {
-                eprintln!("[dsh-x] CUA 路径回填失败: {e}");
+                eprintln!("[DSH X] CUA 路径回填失败: {e}");
             }
         }
         CuaCmd::Reveal => {
@@ -63,7 +63,7 @@ pub fn handle(webview: &wry::WebView, cmd: CuaCmd) {
                 // `open -R` 是「在 Finder 中显示」，不启动 app
                 spawn("open", &["-R", &app.display().to_string()]);
             } else {
-                eprintln!("[dsh-x] CUA: 找不到 helper，无法在 Finder 中显示");
+                eprintln!("[DSH X] CUA: 找不到 helper，无法在 Finder 中显示");
             }
         }
         CuaCmd::PaneScreen => {
@@ -77,7 +77,7 @@ pub fn handle(webview: &wry::WebView, cmd: CuaCmd) {
             // 注意：这会同时清掉同 bundle id 的其它安装（如 DSH NEXT），页面已提示。
             spawn("tccutil", &["reset", "ScreenCapture", BUNDLE_ID]);
             spawn("tccutil", &["reset", "Accessibility", BUNDLE_ID]);
-            eprintln!("[dsh-x] CUA: 已请求重置 {BUNDLE_ID} 的授权");
+            eprintln!("[DSH X] CUA: 已请求重置 {BUNDLE_ID} 的授权");
         }
     }
 }
@@ -88,7 +88,7 @@ const BUNDLE_ID: &str = "com.deepseek.harness.computer-use";
 fn spawn(bin: &str, args: &[&str]) {
     match Command::new(bin).args(args).spawn() {
         Ok(_) => {}
-        Err(e) => eprintln!("[dsh-x] CUA: {bin} 启动失败: {e}"),
+        Err(e) => eprintln!("[DSH X] CUA: {bin} 启动失败: {e}"),
     }
 }
 
@@ -101,97 +101,11 @@ fn platform_dir() -> &'static str {
     }
 }
 
-/// 固定目录：`~/Library/Application Support/dsh-x/Computer Use/current`。
-///
-/// 为什么要复制一份：上游 helper 在 `native/bin/darwin-<arch>/<sha256>/` 里，
-/// 每次 dsh 升级目录名就换一个。系统设置只显示同名条目、看不到路径，用户没法
-/// 分辨该勾哪个。把 `.app` 整份复制到固定路径后，`helperPath` 永远指向同一处，
-/// 授权对象也就唯一了（TCC 记的是签名要求，换路径不影响已授权）。
-fn pinned_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library/Application Support/dsh-x")
-            .join("Computer Use"),
-    )
-}
-
-/// 把 vendor helper 同步到固定路径，返回固定路径下的 `.app`。
-///
-/// 用 `ditto` 而不是 `cp -R`：`.app` 里的符号链接、权限位和扩展属性都要留住，
-/// 否则签名校验会失败。需要重拷时（vendor 的 bundle hash 变了）先删再拷。
-pub fn pin_helper() -> Option<PathBuf> {
-    let vendor = helper_from_dsh_bin(&crate::runtime::dsh::resolve_dsh(None)?)?;
-    let bundle = current_bundle(&vendor.parent()?.parent()?.join("current.json"))?;
-
-    let root = pinned_root()?;
-    let current = root.join("current");
-    let app = current.join("DSH Computer Use.app");
-    let marker = current.join(".bundle");
-
-    let fresh = app.is_dir()
-        && std::fs::read_to_string(&marker)
-            .map(|s| s.trim() == bundle)
-            .unwrap_or(false);
-    if fresh {
-        return Some(app);
-    }
-
-    if std::fs::remove_dir_all(&current).is_err() && current.exists() {
-        eprintln!("[dsh-x] CUA: 清不掉旧的固定副本 {}", current.display());
-        return None;
-    }
-    std::fs::create_dir_all(&current).ok()?;
-    let ok = Command::new("ditto")
-        .arg(&vendor)
-        .arg(&app)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !ok {
-        eprintln!("[dsh-x] CUA: 复制 helper 失败");
-        return None;
-    }
-    let _ = std::fs::write(&marker, &bundle);
-    eprintln!("[dsh-x] CUA: helper 已固定到 {}", app.display());
-    Some(app)
-}
-
-/// 供 dsh 用的叠加配置：把 ui-cua 的 `helperPath` 指到固定副本。
-///
-/// 走 `--patch` 而不是改用户的 `cordis.patch.yml`：升级/卸载时不留垃圾，
-/// 用户自己的配置也永远不被壳偷偷改写。
-/// 默认不注入 patch。设 `DSH_X_CUA_PATCH=1` 恢复旧行为（钉固定路径）。
-pub fn patch_enabled() -> bool {
-    std::env::var("DSH_X_CUA_PATCH").is_ok_and(|v| !v.is_empty() && v != "0")
-}
-
-pub fn overlay_patch() -> Option<PathBuf> {
-    let app = pin_helper()?;
-    let exec = app.join("Contents/MacOS/dsh-cua-native");
-    if !exec.is_file() {
-        eprintln!("[dsh-x] CUA: 固定副本里没有可执行文件，跳过 patch");
-        return None;
-    }
-    let text = format!(
-        "# 由 DSH X 在启动时生成：把 CUA helper 钉到固定路径，勿手改。\n- id: ui-cua\n  name: \"@deepseek-ai/dsh-cua\"\n  config:\n    helperPath: {}\n",
-        exec.display()
-    );
-    let path = pinned_root()?.join("cua-helper.yml");
-    std::fs::write(&path, text).ok()?;
-    Some(path)
-}
-
-/// 算出 helper 的 `.app` 路径（优先返回固定副本，即 dsh 实际会用的那一份）。
+/// 算出 dsh 实际会用的 helper `.app` 路径。
 ///
 /// 优先级：`DSH_X_CUA_HELPER` 环境变量 → profile patch 里的 `helperPath`
 /// → 从 dsh 可执行文件推包路径再用 `current.json` 的 hash。
 pub fn helper_app() -> Option<PathBuf> {
-    if let Some(pinned) = pinned_root().map(|r| r.join("current/DSH Computer Use.app")) {
-        if pinned.is_dir() {
-            return Some(pinned);
-        }
-    }
     if let Some(explicit) = std::env::var_os("DSH_X_CUA_HELPER") {
         let p = PathBuf::from(explicit);
         return Some(normalize_app(&p));
@@ -199,7 +113,7 @@ pub fn helper_app() -> Option<PathBuf> {
     if let Some(from_patch) = helper_from_patch() {
         return Some(normalize_app(&from_patch));
     }
-    let dsh_bin = crate::runtime::dsh::resolve_dsh(None)?;
+    let dsh_bin = crate::host::bin::resolve_dsh(None)?;
     helper_from_dsh_bin(&dsh_bin)
 }
 
@@ -289,6 +203,130 @@ fn current_bundle(path: &Path) -> Option<String> {
     v.get("bundle")?.as_str().map(str::to_string)
 }
 
+/// helper 的当前状态，供「系统权限」页、菜单和诊断使用。
+///
+/// `authorized` 无法真正查询：TCC 没有「只读授权位、不弹窗」的公开接口，
+/// 读 TCC.db 又要完全磁盘访问。这里用「`.app` 里确实有一个可执行的二进制」
+/// 作为代理——不可执行时，就算系统设置里勾了授权也跑不起来；反过来可执行
+/// 不代表用户勾了，页面/菜单文案只说「可执行」，不替系统下结论。
+#[derive(Debug, Clone)]
+pub struct HelperStatus {
+    /// 算出来的 helper `.app`；找不到是 None
+    pub path: Option<PathBuf>,
+    /// `.app/Contents/MacOS/` 里至少有一个带执行位的普通文件
+    pub executable: bool,
+    /// 以「可执行」代替「已授权」（原因见上）
+    pub authorized: bool,
+}
+
+impl HelperStatus {
+    pub fn query() -> Self {
+        let path = helper_app();
+        let executable = path.as_deref().map(executable_app).unwrap_or(false);
+        Self {
+            path,
+            executable,
+            authorized: executable,
+        }
+    }
+
+    /// 单行状态（菜单/诊断同源）。
+    pub fn summary(&self) -> String {
+        match &self.path {
+            Some(p) if self.executable => {
+                format!("{}（可执行，系统设置里应已出现同名条目）", p.display())
+            }
+            Some(p) => format!(
+                "{}（不可执行：重装 dsh，或检查包内 native/bin/{}/current.json）",
+                p.display(),
+                platform_dir()
+            ),
+            None => format!(
+                "未找到 —— 重装 dsh（npm i -g @deepseek-ai/dsh），或检查 dsh 包内 native/bin/{}/current.json",
+                platform_dir()
+            ),
+        }
+    }
+
+    /// 启动时打一行；找不到时这条就是唯一的排障线索。
+    pub fn log(&self) {
+        if self.path.is_some() && self.authorized {
+            eprintln!("[DSH X] CUA helper: {}", self.summary());
+        } else {
+            eprintln!("[DSH X] CUA helper 不可用: {}", self.summary());
+        }
+    }
+}
+
+/// 当前 helper 状态（等价 `HelperStatus::query()`）。
+pub fn status() -> HelperStatus {
+    HelperStatus::query()
+}
+
+/// `.app` 里是否有可执行的二进制。
+fn executable_app(app: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let macos = app.join("Contents").join("MacOS");
+    let Ok(dir) = std::fs::read_dir(macos) else {
+        return false;
+    };
+    dir.filter_map(|e| e.ok()).any(|e| {
+        let p = e.path();
+        p.is_file()
+            && std::fs::metadata(&p)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    })
+}
+
+/// 启动时清理早期版本 pin 路径留下的副本（只删我们自己生成过的两样）。
+///
+/// 旧做法：把 helper 复制到数据目录，再写 `cua-helper.yml` 让 dsh 用固定路径。
+/// 但 helper 是 ad-hoc 签名，TCC 记的是 cdhash，不是路径：升级换掉 helper 后
+/// 旧授权对不上，pin 保不住授权；更糟的是 patch 会整份替换插件配置。现在改为
+/// 每次按 `current.json` 现算真实路径（见 `helper_app`），不再 pin。
+pub fn cleanup_legacy_pin() {
+    let dir = crate::support::paths::support_dir("Computer Use");
+    let current = dir.join("current");
+    if current.exists() {
+        match std::fs::remove_dir_all(&current) {
+            Ok(()) => eprintln!(
+                "[DSH X] CUA: 已清理历史遗留的 helper pin 目录 {}",
+                current.display()
+            ),
+            Err(e) => eprintln!(
+                "[DSH X] CUA: 清理 {} 失败: {e}（可手动删除）",
+                current.display()
+            ),
+        }
+    }
+    // 旧实现把 patch 文件放在 `Computer Use/cua-helper.yml`（早期还有过数据目录根下
+    // 一份）；两个位置都只删我们生成过的这个文件。
+    let mut ymls = vec![dir.join("cua-helper.yml")];
+    let root_yml = crate::support::paths::support_dir("cua-helper.yml");
+    if root_yml != ymls[0] {
+        ymls.push(root_yml);
+    }
+    for yml in ymls.iter().filter(|p| p.exists()) {
+        match std::fs::remove_file(yml) {
+            Ok(()) => eprintln!("[DSH X] CUA: 已清理历史遗留的 {}", yml.display()),
+            Err(e) => eprintln!(
+                "[DSH X] CUA: 清理 {} 失败: {e}（可手动删除）",
+                yml.display()
+            ),
+        }
+    }
+    // 目录空了才顺手删；用户若在里头放了别的东西就留着
+    if dir.is_dir() {
+        let empty = std::fs::read_dir(&dir)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if empty {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,10 +346,24 @@ mod tests {
         assert_eq!(normalize_app(app), app);
     }
 
+    #[test]
+    fn detects_executable_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("dshx-helper-test-{}", std::process::id()));
+        let macos = dir.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let bin = macos.join("dsh-cua-native");
+        std::fs::write(&bin, b"x").unwrap();
+        assert!(!executable_app(&dir), "没有执行位不算可执行");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(executable_app(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 本机有 dsh 时必须能算出 helper；没有就跳过（CI 上没有 dsh）。
     #[test]
     fn resolves_helper_on_this_machine() {
-        let Some(bin) = crate::runtime::dsh::resolve_dsh(None) else {
+        let Some(bin) = crate::host::bin::resolve_dsh(None) else {
             eprintln!("跳过：本机没找到 dsh");
             return;
         };

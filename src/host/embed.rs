@@ -74,18 +74,18 @@ pub fn ensure_plugin(profile_dir: &Path) -> Result<bool, String> {
             // 同一份内容：不重复装（重复加载会得到两个插件实例）
             Some(have) if have == want => return Ok(false),
             // 我们自己之前放的旧副本：换成包里这份
-            Some(_) => eprintln!("[dsh-x] 内置插件: profile 里是旧副本，替换为包内版本"),
+            Some(_) => eprintln!("[DSH X] 内置插件: profile 里是旧副本，替换为包内版本"),
             // 外部安装的（dsh plugin install）：只有不比包里新才接管
             None => {
                 let have = read_version(&dest);
                 let want_v = read_version(&src);
                 if version_gt(&have, &want_v) {
                     eprintln!(
-                        "[dsh-x] 内置插件: profile 里已装 {have}（比包内的 {want_v} 新），保留用户版本"
+                        "[DSH X] 内置插件: profile 里已装 {have}（比包内的 {want_v} 新），保留用户版本"
                     );
                     return Ok(false);
                 }
-                eprintln!("[dsh-x] 内置插件: 用包内 {want_v} 取代 profile 里的 {have}");
+                eprintln!("[DSH X] 内置插件: 用包内 {want_v} 取代 profile 里的 {have}");
             }
         }
     }

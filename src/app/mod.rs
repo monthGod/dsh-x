@@ -3,13 +3,10 @@
 //! 这一层只关心「用户看到什么、点了什么」，不碰 dsh 进程和 WebKit。
 
 pub mod chrome;
-pub mod live;
 pub mod menu;
 pub mod pages;
-#[cfg(target_os = "macos")]
-pub mod preview;
 pub mod tray;
 
 mod shell;
 
-pub use shell::{build_webview, hide_titlebar, next_timer, renderer_alive, App, Ui};
+pub use shell::{build_webview, hide_titlebar, is_internal, next_timer, renderer_alive, App, Ui};

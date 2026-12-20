@@ -1,4 +1,4 @@
-//! 三态 UI：加载中 / 错误 / 休眠。
+//! 两态占位页：加载中 / 错误（就绪态直接显示 dsh 页面，休眠只隐藏窗口、不换页）。
 //!
 //! 全部用 `load_html` 内嵌，不建自定义协议、不依赖文件系统：
 //! 同一个 webview 里换文档即可，页面进程不变（决策 2）。
@@ -58,24 +58,6 @@ pub const LOADING: &str = r#"<!doctype html>
   <div class="hint">Loading plugins…</div>
 </div></body></html>"#;
 
-pub const SLEEP: &str = r#"<!doctype html>
-<html lang="zh"><head><meta charset="utf-8">
-<meta name="color-scheme" content="light dark">
-<style>
-  html,body{height:100%;margin:0;background:#fbfbfd;color:#8e8e93;
-    font:13px/1.7 -apple-system,BlinkMacSystemFont,sans-serif;
-    display:grid;place-items:center;user-select:none;-webkit-user-select:none}
-  .box{text-align:center}
-  .title{color:#3a3a3c;font-size:15px;margin-bottom:6px}
-  @media (prefers-color-scheme:dark){
-    html,body{background:#1c1c1e} .title{color:#e5e5e7}
-  }
-</style></head>
-<body><div class="box">
-  <div class="title">已休眠</div>
-  <div>页面已释放以节省内存<br>点按窗口恢复会话</div>
-</div></body></html>"#;
-
 /// 红灯错误页：错误码 + 文案 + 详情 + 重试
 pub fn error_page(f: &Failure) -> String {
     let title = escape(f.code.message());
@@ -88,7 +70,7 @@ pub fn error_page(f: &Failure) -> String {
     };
     // 重试按钮：postMessage 给宿主
     let hint = match f.code {
-        Code::NotFound => "安装后点重试，或设置 DSH_BIN 指定路径",
+        Code::NotFound => "安装后点重试，或设置 DSH_X_BIN 指定路径",
         Code::PortBusyNonHttp => "设置 DSH_X_PORT 换一个端口",
         _ => "点重试会重新走一遍启动流程",
     };

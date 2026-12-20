@@ -36,9 +36,6 @@ pub struct Rect {
 
 struct Guest {
     view: Retained<WKWebView>,
-    /// 已经加载过的地址，避免重复 load
-    #[allow(dead_code)]
-    loaded: Option<String>,
     /// 页面最近一次给的矩形（CSS px）。浮层让位后要靠它把位置放回来，
     /// 所以必须自己记一份，不能只依赖下一次 IPC。
     rect: Rect,
@@ -95,13 +92,13 @@ define_class!(
             }
 
             let lease = source.as_deref().and_then(lease_of_view);
-            if std::env::var_os("DSH_X_GUEST_SMOKE").is_some() {
+            if crate::support::env::flag("DSH_X_GUEST_SMOKE") {
                 eprintln!("[trace] {name} lease={lease:?} {text}");
             }
             let Some(lease) = lease else {
                 return;
             };
-            if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+            if crate::support::env::flag("DSH_X_TRACE_GUEST") {
                 let limit = if text.contains("\"name\":\"probe\"") { 8000 } else if text.contains("unsupported") || text.contains("\"error\"") { 700 } else { 160 };
                 let brief: String = text.chars().take(limit).collect();
                 let tag = if text.contains("unsupported") { " [UNSUPPORTED]" } else { "" };
@@ -133,7 +130,7 @@ fn handler() -> Option<Retained<DshxHandler>> {
 /// guest 顶部留白带的窗口拖动 / 双击缩放。
 ///
 /// 只在 `WKScriptMessageHandler` 的同栈回调里有效：这里 `msg_send![view, window]`
-/// 拿到的是当前窗口，`chrome::drag_now` 再取 `NSApp.currentEvent`（就是这次 mousedown）。
+/// 拿到的是当前窗口，`platform::window::drag_now` 再取 `NSApp.currentEvent`（就是这次 mousedown）。
 fn drag_or_zoom(view: &WKWebView, name: &str) {
     use objc2::runtime::AnyObject;
     unsafe {
@@ -142,8 +139,8 @@ fn drag_or_zoom(view: &WKWebView, name: &str) {
             return;
         }
         if name == "dshxDrag" {
-            let r = crate::app::chrome::drag_now(win as usize);
-            if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+            let r = crate::platform::window::drag_now(win as usize);
+            if crate::support::env::flag("DSH_X_TRACE_GUEST") {
                 eprintln!("[gte] guest 拖动: {r}");
             }
         } else {
@@ -177,7 +174,7 @@ pub fn register_main(webview: &wry::WebView) {
         let retained: Retained<WKWebView> =
             unsafe { Retained::retain(wk_ptr) }.expect("main wkwebview");
         STATE.with(|s| s.borrow_mut().main = Some(retained));
-        eprintln!("[dsh-x] guest 宿主就绪（WKWebView 子视图模式）");
+        eprintln!("[DSH X] guest 宿主就绪（WKWebView 子视图模式）");
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -196,7 +193,7 @@ pub fn handle_overlay_ipc(body: &str) -> bool {
             static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
         // 临时诊断：确认 ipc 通道到底有没有消息进来
-        if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+        if crate::support::env::flag("DSH_X_TRACE_GUEST") {
             SEEN.with(|c| c.set(c.get() + 1));
             if SEEN.with(|c| c.get()) <= 3 {
                 let head: String = body.chars().take(60).collect();
@@ -211,7 +208,7 @@ pub fn handle_overlay_ipc(body: &str) -> bool {
     let Some(field) = value.get("dshxOverlay") else {
         return false;
     };
-    if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+    if crate::support::env::flag("DSH_X_TRACE_GUEST") {
         if let Some(dbg) = value.get("dshxOverlayDbg").and_then(|v| v.as_array()) {
             for row in dbg {
                 eprintln!("[gte] cand {}", row.as_str().unwrap_or("?"));
@@ -229,7 +226,7 @@ pub fn handle_overlay_ipc(body: &str) -> bool {
             visible: true,
         })
     };
-    if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+    if crate::support::env::flag("DSH_X_TRACE_GUEST") {
         let n = value.get("dshxOverlayN").and_then(|v| v.as_u64()).unwrap_or(0);
         eprintln!("[gte] overlay n={n} {:?}", rect.map(|r| (r.x, r.y, r.w, r.h)));
     }
@@ -262,10 +259,10 @@ fn set_overlay(rect: Option<Rect>) {
     }
     match rect {
         Some(r) => eprintln!(
-            "[dsh-x] 页面浮层 {}x{}@{},{}",
+            "[DSH X] 页面浮层 {}x{}@{},{}",
             r.w as i64, r.h as i64, r.x as i64, r.y as i64
         ),
-        None => eprintln!("[dsh-x] 页面浮层已关闭"),
+        None => eprintln!("[DSH X] 页面浮层已关闭"),
     }
     // 逐个重算：让位/复位都走 place()，不再依赖下一次 rect IPC
     let (main, targets): (Option<Retained<WKWebView>>, Vec<(Retained<WKWebView>, Rect)>) =
@@ -292,7 +289,7 @@ pub fn handle_ipc(body: &str) -> bool {
         return false;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(inner) else {
-        eprintln!("[dsh-x] guest ipc 解析失败: {inner}");
+        eprintln!("[DSH X] guest ipc 解析失败: {inner}");
         return true;
     };
     let op = value.get("op").and_then(|v| v.as_str()).unwrap_or("");
@@ -347,7 +344,7 @@ pub fn handle_ipc(body: &str) -> bool {
             reply(id, true, serde_json::Value::Null, None);
         }
         other => {
-            eprintln!("[dsh-x] guest ipc 未知操作: {other}");
+            eprintln!("[DSH X] guest ipc 未知操作: {other}");
             reply(id, false, serde_json::Value::Null, Some("unknown op".into()));
         }
     }
@@ -392,7 +389,7 @@ fn attach_guest(lease: &str, rect: Rect, src: &str) {
     if lease.is_empty() {
         return;
     }
-    if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+    if crate::support::env::flag("DSH_X_TRACE_GUEST") {
         eprintln!("[gte] attach lease={lease} rect={}x{} at {},{ } src={src}", rect.w, rect.h, rect.x, rect.y);
     }
     let exists = STATE.with(|s| s.borrow().guests.contains_key(lease));
@@ -403,7 +400,6 @@ fn attach_guest(lease: &str, rect: Rect, src: &str) {
                 lease.to_string(),
                 Guest {
                     view: view.clone(),
-                    loaded: None,
                     rect,
                 },
             );
@@ -411,11 +407,6 @@ fn attach_guest(lease: &str, rect: Rect, src: &str) {
         add_to_main(&view, rect);
         if let Some(url) = normalize_src(src) {
             load_view(&view, &url);
-            STATE.with(|s| {
-                if let Some(g) = s.borrow_mut().guests.get_mut(lease) {
-                    g.loaded = Some(url);
-                }
-            });
         }
     }
     update_rect(lease, rect);
@@ -454,7 +445,7 @@ fn create_guest() -> Option<Retained<WKWebView>> {
     // guest 内的探针
     let probe_src = include_str!("../../assets/guest-page.js");
     let probe_owned;
-    let probe: &str = if std::env::var_os("DSH_X_AUTO_PROBE").is_some() {
+    let probe: &str = if crate::support::env::flag("DSH_X_AUTO_PROBE") {
         probe_owned = format!("window.__dshxProbe=true;{probe_src}");
         &probe_owned
     } else {
@@ -536,7 +527,7 @@ fn place(main: &WKWebView, view: &WKWebView, rect: Rect, overlay: Option<Rect>) 
     if LAST.with(|l| l.get()) != now {
         LAST.with(|l| l.set(now));
         eprintln!(
-            "[dsh-x] guest 显隐 visible={} degenerate={degenerate} yielded={yielded} rect={}x{}@{},{}",
+            "[DSH X] guest 显隐 visible={} degenerate={degenerate} yielded={yielded} rect={}x{}@{},{}",
             rect.visible, rect.w as i64, rect.h as i64, rect.x as i64, rect.y as i64
         );
     }
@@ -569,7 +560,7 @@ fn overlaps(a: &Rect, b: &Rect) -> bool {
 }
 
 fn update_rect(lease: &str, rect: Rect) {
-    if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+    if crate::support::env::flag("DSH_X_TRACE_GUEST") {
         eprintln!("[gte] rect lease={lease} {}x{} at {},{ }", rect.w, rect.h, rect.x, rect.y);
     }
     let main = STATE.with(|s| s.borrow().main.clone());
@@ -626,16 +617,11 @@ fn load_guest(lease: &str, url: &str) {
     let view = STATE.with(|s| s.borrow().guests.get(lease).map(|g| g.view.clone()));
     let Some(view) = view else { return };
     load_view(&view, url);
-    STATE.with(|s| {
-        if let Some(g) = s.borrow_mut().guests.get_mut(lease) {
-            g.loaded = Some(url.to_string());
-        }
-    });
 }
 
 fn load_view(view: &WKWebView, url: &str) {
     let Some(nsurl) = NSURL::URLWithString(&NSString::from_str(url)) else {
-        eprintln!("[dsh-x] guest 地址非法: {url}");
+        eprintln!("[DSH X] guest 地址非法: {url}");
         return;
     };
     let req = NSURLRequest::requestWithURL(&nsurl);
@@ -763,7 +749,7 @@ fn dispatch_message(lease: &str, name: &str, text: &str) {
         obj.insert("lease".into(), serde_json::json!(lease));
     }
     let json = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
-    if std::env::var_os("DSH_X_TRACE_GUEST").is_some() {
+    if crate::support::env::flag("DSH_X_TRACE_GUEST") {
         let brief: String = json.chars().take(200).collect();
         eprintln!("[gte->] {brief}");
     }

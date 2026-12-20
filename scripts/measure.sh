@@ -9,11 +9,11 @@ HIDE_AFTER="${2:-40}"
 STEP="${3:-15}"
 HIBERNATE="${4:-}"
 
-BIN="./target/release/dsh-x"
-[ -x "$BIN" ] || BIN="./target/debug/dsh-x"
+BIN="./target/release/dshx"
+[ -x "$BIN" ] || BIN="./target/debug/dshx"
 [ -x "$BIN" ] || { echo "先构建: cargo build --release" >&2; exit 1; }
 
-LOG="/tmp/dsh-x-measure.log"
+LOG="/tmp/dshx-measure.log"
 : > "$LOG"
 
 # WebKit XPC 进程快照（启动前）
@@ -59,7 +59,7 @@ sample() {
   fi
 
   printf '\n== %s (t+%ss) ==\n' "$label" "$t"
-  printf '  壳 dsh-x            : %5s MB  (footprint, pid %s)\n' "$shell_f" "$APP_PID"
+  printf '  壳 DSH X            : %5s MB  (footprint, pid %s)\n' "$shell_f" "$APP_PID"
   for pid in $AFTER_WEBKIT; do
     [ -d "/proc/$pid" ] 2>/dev/null || ps -p "$pid" >/dev/null 2>&1 || continue
     name=$(ps -o comm= -p "$pid" 2>/dev/null | sed 's|.*/||')
@@ -97,7 +97,7 @@ done
 
 echo
 echo "== 日志尾部 =="
-grep -E "^\[dsh-x\]" "$LOG" | tail -8
+grep -E "^\[DSH X\]" "$LOG" | tail -8
 echo
 echo "== 清理 =="
 kill -TERM "$APP_PID" 2>/dev/null

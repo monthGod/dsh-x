@@ -2,8 +2,8 @@
 # 终验：硬休眠（卸页面 + 停 dsh），看稳态内存
 set -u
 PORT="${1:-18820}"
-BIN=./target/release/dsh-x
-LOG=/tmp/dsh-x-final.log; : > "$LOG"
+BIN=./target/release/dshx
+LOG=/tmp/dshx-final.log; : > "$LOG"
 snap() { ps -ax -o pid=,comm= | grep -E "com\.apple\.WebKit\.(WebContent|GPU|Networking)" | awk '{print $1}' | sort -u; }
 rss() { ps -o rss= -p "$1" 2>/dev/null | tr -d ' '; }
 BEFORE=$(snap)

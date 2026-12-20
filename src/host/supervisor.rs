@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use tao::event_loop::EventLoopProxy;
 
-use crate::runtime::dsh;
+use crate::host::{auth, bin, port, spawn};
 use crate::support::errors::{Code, Failure};
 use crate::UserEvent;
 
@@ -114,63 +114,38 @@ fn run(
     let _inflight = match InFlight::enter() {
         Some(g) => g,
         None => {
-            eprintln!("[dsh-x] 已有一次启动在跑，跳过这次重复的 start()");
+            eprintln!("[DSH X] 已有一次启动在跑，跳过这次重复的 start()");
             return Ok(());
         }
     };
     // 1. 探测端口
-    let first = dsh::probe(base);
+    let first = auth::probe(base);
     status(proxy, format!("probe {base} -> {first:?}"));
 
     match first {
-        dsh::Probe::Refused => {}
-        dsh::Probe::NonHttp => {
+        auth::Probe::Refused => {}
+        auth::Probe::NonHttp => {
             return Err(Failure::new(
                 Code::PortBusyNonHttp,
                 format!("{base} 被非 HTTP 服务占用"),
             ))
         }
-        dsh::Probe::Http => {
+        auth::Probe::Http => {
             // 端口上已经有 HTTP 服务。如果它是别人启动的 dsh，token 只在它启动时
             // 打到 stdout、不落盘，我们拿不到，页面会停在 "Connect to this Host"。
             // 与其把 401 页塞给用户，不如直接说清楚怎么办。
-            if dsh::needs_auth(base) {
+            if auth::needs_auth(base) {
                 // 先看是不是上次我们拉起的 dsh 遗留（崩溃/强杀后 setsid 的进程还在）。
                 // 是的话认回来杀掉重拉，否则用户会卡在一个永远拿不到 token 的死局里。
-                // 认「端口上正在跑的是不是本 App 的 dsh」，而不是信 pidfile：
-                // pidfile 在强杀 / 退出竞态里会指到早就没了的 pid，于是每次都
-                // 卡成 auth_required，还把这个能认回来的 dsh 留成孤儿。
-                let reclaimed = match dsh::our_dsh_on_port(port) {
-                    Some(pid) => {
-                        status(proxy, format!("回收本 App 遗留的 dsh pid={pid}"));
-                        dsh::kill_group(pid);
-                        // SIGTERM 之后等它真的放开端口；还不放就 SIGKILL
-                        let deadline = Instant::now() + Duration::from_secs(10);
-                        loop {
-                            if dsh::probe(base) == dsh::Probe::Refused {
-                                break;
-                            }
-                            if Instant::now() >= deadline {
-                                status(proxy, format!("pid={pid} 不退，SIGKILL"));
-                                unsafe {
-                                    libc::kill(-pid, libc::SIGKILL);
-                                }
-                                std::thread::sleep(Duration::from_millis(400));
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                        dsh::remove_pidfile();
-                        dsh::probe(base) == dsh::Probe::Refused
-                    }
-                    None => false,
-                };
-                if !reclaimed {
+                // 「是不是我们的」只看 dsh.pid/dsh.port 记录，不再猜命令行：正常
+                // `dsh web` 的 argv 里没有可依赖的标记。
+                if !port::reclaim_our_port(port) {
                     return Err(Failure::new(
                         Code::AuthRequired,
                         format!(
-                            "{base} 上有另一个 dsh 在跑，它的访问 token 无法获取。\n\
-                             请先结束它（dsh-x 要自己拉起才能拿到 token），再点重试。"
+                            "{base} 上有另一个 dsh 在跑，它不是本 App 记录在案的进程，\
+                             访问 token 无法获取。\n\
+                             请先结束它（DSH X 要自己拉起 dsh 才能拿到 token），再点重试。"
                         ),
                     ));
                 }
@@ -186,17 +161,17 @@ fn run(
     }
 
     // 2. 找 dsh
-    let bin: PathBuf = dsh::resolve_dsh(bin).ok_or_else(|| {
+    let bin: PathBuf = bin::resolve_dsh(bin).ok_or_else(|| {
         Failure::new(Code::NotFound, "PATH / nvm / DSH_X_BIN 都没有可执行的 dsh")
     })?;
     status(proxy, format!("dsh bin: {}", bin.display()));
 
     // 3. 拉起（独立进程组）
-    let mut child: Child = dsh::spawn_dsh(&bin, port, host)
+    let mut child: Child = spawn::spawn_dsh(&bin, port, host)
         .map_err(|e| Failure::new(Code::SpawnFailed, format!("{}: {e}", bin.display())))?;
     let pid = child.id() as i32;
     PGID.store(pid, Ordering::SeqCst);
-    dsh::write_pidfile(pid, port);
+    port::record_owner(pid, port);
     status(proxy, format!("spawned dsh pid={pid} pgid={pid}"));
     let _ = proxy.send_event(UserEvent::Spawning);
 
@@ -217,7 +192,7 @@ fn run(
                             if !t.is_empty() {
                                 eprintln!("[dsh] {t}");
                             }
-                            if let Some(url) = dsh::extract_token_url(t) {
+                            if let Some(url) = auth::extract_token_url(t) {
                                 let _ = url_tx.send(url);
                             }
                         }
@@ -246,13 +221,13 @@ fn run(
             return Ok(());
         }
         if let Ok(url) = url_rx.recv_timeout(Duration::from_millis(50)) {
-            status(proxy, format!("token url: {}", dsh::redact(&url)));
+            status(proxy, format!("token url: {}", auth::redact(&url)));
             // 远程访问要用完整 token 链接：落到文件里，菜单「复制远程访问链接」读它
-            dsh::save_url(&url);
+            auth::save_url(&url);
             let _ = proxy.send_event(UserEvent::Navigate(url));
             return Ok(());
         }
-        if http_ready.is_none() && dsh::probe(base) == dsh::Probe::Http {
+        if http_ready.is_none() && auth::probe(base) == auth::Probe::Http {
             http_ready = Some(Instant::now());
             let _ = proxy.send_event(UserEvent::Waiting);
         }
@@ -277,11 +252,14 @@ fn run(
 }
 
 /// 健康巡检：Ready 之后定期探端口，连续 3 次失败才判死（避免抖动误报）
-pub fn start_health(port: u16, interval: Duration, proxy: EventLoopProxy<UserEvent>) {
+///
+/// `base` 必须是实际访问的地址（`Config::base()`），不能写死回环：
+/// 远程模式（`DSH_X_HOST=<网卡 IP>`）下 dsh 只绑那张网卡，探 127.0.0.1
+/// 必然连不上，45s 后就会误报 unreachable 错误页。
+pub fn start_health(base: String, interval: Duration, proxy: EventLoopProxy<UserEvent>) {
     if interval.is_zero() {
         return;
     }
-    let base = format!("http://127.0.0.1:{port}");
     std::thread::Builder::new()
         .name("health".into())
         .spawn(move || {
@@ -291,7 +269,7 @@ pub fn start_health(port: u16, interval: Duration, proxy: EventLoopProxy<UserEve
                 if QUITTING.load(Ordering::SeqCst) {
                     return;
                 }
-                if dsh::probe(&base) == dsh::Probe::Http {
+                if auth::probe(&base) == auth::Probe::Http {
                     misses = 0;
                     continue;
                 }
@@ -316,8 +294,8 @@ fn status(proxy: &EventLoopProxy<UserEvent>, s: String) {
 pub fn stop() {
     QUITTING.store(true, Ordering::SeqCst);
     kill_group();
-    // 正常退出就把 pidfile 清掉，免得下次启动误判成"遗留进程"
-    dsh::remove_pidfile();
+    // 正常退出就清掉 pid/端口记录，免得下次启动误判成「遗留进程」
+    port::clear_record();
 }
 
 /// 只杀进程组，不置 QUITTING——深度休眠用，之后还能再 start
@@ -326,7 +304,7 @@ pub fn kill_group() {
     if pgid <= 0 {
         return;
     }
-    eprintln!("[dsh-x] stopping dsh pgid={pgid}");
+    eprintln!("[DSH X] stopping dsh pgid={pgid}");
     unsafe {
         libc::kill(-pgid, libc::SIGTERM);
     }
@@ -337,7 +315,7 @@ pub fn kill_group() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    eprintln!("[dsh-x] SIGTERM 超时，SIGKILL pgid={pgid}");
+    eprintln!("[DSH X] SIGTERM 超时，SIGKILL pgid={pgid}");
     unsafe {
         libc::kill(-pgid, libc::SIGKILL);
     }

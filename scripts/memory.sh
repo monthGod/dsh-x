@@ -11,16 +11,16 @@
 #   ./scripts/memory.sh                 # 采样 10 次，每 2s
 #   ./scripts/memory.sh 30 5            # 采样 30 次，每 5s
 #
-# 注意：需要 dsh-x 正在运行。
+# 注意：需要 DSH X 正在运行。
 
 set -uo pipefail
 
 COUNT="${1:-10}"
 INTERVAL="${2:-2}"
 
-SHELL_PID="$(pgrep -f 'DSH X.app/Contents/MacOS/DSH X|release/dsh-x' | head -1 || true)"
+SHELL_PID="$(pgrep -f 'DSH X.app/Contents/MacOS/DSH X|release/dshx' | head -1 || true)"
 if [[ -z "${SHELL_PID}" ]]; then
-  echo "dsh-x 未运行" >&2
+  echo "DSH X 未运行" >&2
   exit 1
 fi
 

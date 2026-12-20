@@ -4,15 +4,15 @@
 候」把内存还回去。所有代码按**职责**分四层，依赖只能单向向下：
 
 ```
-main.rs  ──►  app/  ──►  platform/          （app 可以调 platform）
-                │
-                ├──►  runtime/             （app 可以调 runtime）
-                │
-                └──►  support/             （谁都可以调，它不反过来依赖谁）
+main.rs  ──►  app/  ──►  ┌─ host/     ─┐
+                │        ├─ cua/       ├──►  support/   （谁都可以调，它不反过来依赖谁）
+                ├──────► ├─ preview/  ─┤
+                └──────► └─ platform/ ─┘
 ```
 
-`platform/` 和 `runtime/` 之间不允许互相依赖：原生能力不知道怎么拉起 dsh，
-dsh 运行时也不知道窗口长什么样。
+`host/`、`cua/`、`preview/`、`platform/` 四个模块**平级**，互相不依赖：原生能力不知道
+怎么拉起 dsh，dsh 运行时也不知道窗口长什么样。`host`/`cua`/`preview` 都不得引用 `app`，
+`platform` 也不得引用 `host`/`cua`/`preview`——需要的小工具下沉到 `support/`。
 
 ## 目录
 
@@ -20,23 +20,38 @@ dsh 运行时也不知道窗口长什么样。
 src/
   main.rs                入口：日志落盘 + 装配 + 事件循环 + UserEvent 定义（唯一的全局状态交换点）
   app/                   壳自己的 UI 与生命周期，纯 macOS 窗口语义
-    shell.rs             App：三态（加载/错误/页面）、导航策略、隐藏/休眠、重试
+    shell.rs             App：三态（加载/就绪/错误）、导航策略、隐藏/休眠、重试
     chrome.rs            窗口外观：隐藏标题栏、红绿灯重摆、全屏同步、右键菜单裁剪
     menu.rs              应用菜单（⌘C/⌘V 能用的前提）+ 菜单事件处理函数
     tray.rs              菜单栏图标与菜单项 id
-    pages.rs             内嵌的加载中 / 错误 / 休眠三态页面（load_html，不落盘）
+    pages.rs             内嵌的加载中 / 错误占位页（load_html，不落盘；就绪态直接显示 dsh 页面）
+  host/                  dsh 进程与它的配置
+    config.rs            环境变量 → 运行期配置
+    supervisor.rs        启动状态机：探测端口 → 拉起/等待 → 就绪 → 健康检查
+    bin.rs               找 dsh 可执行文件（DSH_X_BIN，旧名 DSH_BIN 兼容）
+    auth.rs              解析 token URL、写 url.txt
+    spawn.rs             命令行组装与 setsid 拉起
+    port.rs              端口探测 + 认领（只认 dsh.pid/dsh.port 记录的 pid 与端口）
+    embed.rs             内置插件：profile 里没装时才从 App 包里装
+  cua/                   CUA 周边（不碰 AppKit 视图）
+    helper.rs            helper .app 路径解析 + 状态查询；清理早期 pin 副本
+    feed.rs              会话日志流：zstd 帧 → CUA 动作/截图事件
+  preview/               预览浮窗（NSView，不是第二个 WebView）
+    mod.rs               浮窗视图、hover/淡出、位置记忆、抓帧节流
   platform/              macOS 原生能力：wry/tao 没暴露、必须自己补的部分
     mac.rs               NSStatusItem（菜单栏图标）、渲染进程看门狗
     guest.rs             官网子 WebView 宿主（Electron <webview> 的替代物）
     filedialog.rs        <input type="file"> 的 NSOpenPanel 桥
-  runtime/               dsh 进程与它的配置
-    config.rs            环境变量 → 运行期配置
-    supervisor.rs        启动状态机：探测端口 → 拉起/等待 → 就绪 → 健康检查
-    dsh.rs               找 dsh 可执行文件、解析 token URL、回收端口
-    embed.rs             内置插件：profile 里没装时才从 App 包里装
+    devtools.rs          Inspector / 诊断信息 / 日志打开
+    live.rs              CGWindowListCreateImage 抓帧
+    window.rs            原生窗口拖动（NSApp.currentEvent）
   support/               横切工具，不含业务
     errors.rs            错误码与中文文案
     metrics.rs           内存度量（验收用）
+    paths.rs             数据目录 / 日志 / 锁文件路径（唯一硬编码处；含旧数据目录一次性迁移）
+    env.rs               DSH_X_* 读取与真假判定（0/false/空 = 关）
+    fsx.rs               atomic_write（同目录 tmp + rename + chmod）
+    js.rs                JS 字符串字面量转义
 assets/                  注入用的 JS/CSS、图标源文件
 scripts/                 打包与验收脚本（make-app.sh 是唯一的出包入口）
 plugins/                 随包分发的 dsh 插件（dsh-deepseek-chat）
@@ -49,9 +64,13 @@ docs/                    方案与结构文档
 |---|---|
 | 新增一个菜单项 | `app/menu.rs` 建项 + `main.rs` 的事件分派里处理 |
 | 新增原生能力（通知、快捷键、截图） | `platform/` 下新建模块，`app/` 调它 |
-| 改 dsh 启动参数 / 换端口策略 | `runtime/config.rs` + `runtime/supervisor.rs` |
+| 改 dsh 启动参数 / 换端口策略 | `host/config.rs` + `host/supervisor.rs` + `host/spawn.rs` |
 | 新增错误码与文案 | `support/errors.rs` |
-| 新增注入到网页的脚本 | `assets/*.js`，在 `app/shell.rs` 的 builder 上挂 |
+| 新增注入到网页的脚本 | `assets/*.js`，在 `app/shell.rs` 的 builder 上挂（脚本内容在 `app/chrome.rs`） |
+| 新增 CUA 数据来源 | `cua/feed.rs`（会话日志）或 `cua/helper.rs`（路径） |
+| 改预览浮窗 | `preview/mod.rs` |
+| 新增数据目录/日志路径 | `support/paths.rs`（别处不许硬编码） |
+| 读环境变量 | `support/env.rs`（别直接 `env::var`） |
 
 ## 两条不能破的约束
 

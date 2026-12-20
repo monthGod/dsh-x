@@ -2,8 +2,8 @@
 # 同时报告 RSS 与 footprint：footprint 把已压缩/换出的页也算进来，会高估休眠效果
 set -u
 PORT="${1:-18810}"; HIDE="${2:-10}"; HIB="${3:-10}"; WATCH="${4:-70}"
-BIN="./target/release/dsh-x"
-LOG=/tmp/dsh-x-mem.log; : > "$LOG"
+BIN="./target/release/dshx"
+LOG=/tmp/dshx-mem.log; : > "$LOG"
 snap() { ps -ax -o pid=,comm= | grep -E "com\.apple\.WebKit\.(WebContent|GPU|Networking)" | awk '{print $1}' | sort -u; }
 rss() { ps -o rss= -p "$1" 2>/dev/null | tr -d ' '; }
 fp()  { footprint -p "$1" 2>/dev/null | awk -F'Footprint: ' '/Footprint:/ {split($2,a," "); print a[1] a[2]; exit}'; }

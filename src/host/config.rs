@@ -38,34 +38,31 @@ impl Config {
         // 端口策略：默认 3380（避开 `dsh web` 常用的 3000/3080/3180，
         // 也方便固定端口做隧道转发）。被占就顺序往上找，最后退回系统临时端口。
         // DSH_X_PORT 可以强制指定。
-        let preferred = std::env::var("DSH_X_PORT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3380);
-        let port = pick_port(preferred);
+        let preferred = crate::support::env::num::<u16>("DSH_X_PORT").unwrap_or(3380);
+        let port = crate::host::port::pick_port(preferred);
         Self {
             port,
             preferred_port: preferred,
-            host: std::env::var("DSH_X_HOST").ok().filter(|s| !s.is_empty()),
-            bin: std::env::var("DSH_X_BIN").ok().filter(|s| !s.is_empty()),
+            host: crate::support::env::opt("DSH_X_HOST"),
+            bin: crate::host::bin::explicit_bin(),
             // 界面关掉 1 分钟后进入"非活跃"：页面进程结束，dsh 照跑，远程照通。
             // 设 0 = 关掉即进入；想更保守就调大。
-            hibernate_secs: env_u64("DSH_X_HIBERNATE_SECS").unwrap_or(60),
-            health_secs: env_u64("DSH_X_HEALTH_SECS").unwrap_or(15),
-            devtools: std::env::var("DSH_X_DEVTOOLS").is_ok(),
-            static_mode: std::env::var("DSH_X_STATIC").is_ok(),
-            data_dir: data_dir(),
-            autohide_secs: env_u64("DSH_X_AUTOHIDE_SECS"),
-            autoshow_secs: env_u64("DSH_X_AUTOSHOW_SECS"),
-            metrics: std::env::var("DSH_X_METRICS").is_ok(),
+            hibernate_secs: crate::support::env::num("DSH_X_HIBERNATE_SECS").unwrap_or(60),
+            health_secs: crate::support::env::num("DSH_X_HEALTH_SECS").unwrap_or(15),
+            devtools: crate::support::env::flag("DSH_X_DEVTOOLS"),
+            static_mode: crate::support::env::flag("DSH_X_STATIC"),
+            data_dir: crate::support::paths::data_dir(),
+            autohide_secs: crate::support::env::num("DSH_X_AUTOHIDE_SECS"),
+            autoshow_secs: crate::support::env::num("DSH_X_AUTOSHOW_SECS"),
+            metrics: crate::support::env::flag("DSH_X_METRICS"),
         }
     }
 
     /// 拿到单实例锁后再调：先回收本 App 遗留的 dsh（它占着首选端口、且 token
     /// 拿不回来），再重新挑端口，避免端口每次启动往上漂。
     pub fn reclaim_and_repick(&mut self) {
-        crate::runtime::dsh::reclaim_our_port(self.preferred_port);
-        self.port = pick_port(self.preferred_port);
+        crate::host::port::reclaim_our_port(self.preferred_port);
+        self.port = crate::host::port::pick_port(self.preferred_port);
     }
 
     pub fn base(&self) -> String {
@@ -73,42 +70,4 @@ impl Config {
         let host = self.host.clone().unwrap_or_else(|| "127.0.0.1".into());
         format!("http://{host}:{}", self.port)
     }
-}
-
-/// 找一个空闲端口：优先用期望值，被占就顺序往上找，最后退回系统分配的临时端口。
-fn pick_port(preferred: u16) -> u16 {
-    if is_free(preferred) {
-        return preferred;
-    }
-    let last = preferred.saturating_add(40);
-    for p in preferred.saturating_add(1)..=last {
-        if is_free(p) {
-            eprintln!("[dsh-x] 端口 {preferred} 已被占用，改用 {p}");
-            return p;
-        }
-    }
-    let p = ephemeral_port();
-    eprintln!("[dsh-x] 端口 {preferred}~{last} 都不可用，改用临时端口 {p}");
-    p
-}
-
-fn is_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-}
-
-fn ephemeral_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(3180)
-}
-
-pub fn env_u64(k: &str) -> Option<u64> {
-    std::env::var(k).ok().and_then(|v| v.parse().ok())
-}
-
-/// ~/Library/Application Support/dsh-x
-fn data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    PathBuf::from(home).join("Library/Application Support/dsh-x")
 }

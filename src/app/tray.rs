@@ -29,7 +29,7 @@ impl Tray {
 
         let item = crate::platform::mac::install_status_item(ContextMenu::ns_menu(&menu));
         if item.is_none() {
-            eprintln!("[dsh-x] 菜单栏图标创建失败（不影响主窗口）");
+            eprintln!("[DSH X] 菜单栏图标创建失败（不影响主窗口）");
         }
 
         Self {

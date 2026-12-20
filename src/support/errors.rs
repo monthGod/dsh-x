@@ -31,9 +31,9 @@ impl Code {
     pub fn message(self) -> &'static str {
         match self {
             Self::NotFound => {
-                "未找到 dsh。请先安装 @deepseek-ai/dsh，或设置环境变量 DSH_BIN 为可执行文件路径。"
+                "未找到 dsh。请先安装 @deepseek-ai/dsh，或设置环境变量 DSH_X_BIN 为可执行文件路径。"
             }
-            Self::SpawnFailed => "启动 dsh 失败。请检查 DSH_BIN / 安装是否完整后重试。",
+            Self::SpawnFailed => "启动 dsh 失败。请检查 DSH_X_BIN / 安装是否完整后重试。",
             Self::PortBusyNonHttp => {
                 "目标端口已被其它程序占用（非 HTTP）。请更换 DSH_X_PORT 或释放该端口后重试。"
             }

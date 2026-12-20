@@ -11,10 +11,10 @@ use tao::event_loop::EventLoopProxy;
 use tao::window::Window;
 use wry::{NewWindowResponse, PageLoadEvent, PermissionKind, PermissionResponse, WebView, WebViewBuilder};
 
-use crate::runtime::config::Config;
+use crate::host::config::Config;
 use crate::support::errors::{Code, Failure};
 use crate::app::pages;
-use crate::{app::tray, runtime::{dsh, supervisor}, UserEvent};
+use crate::{app::tray, host::{auth, supervisor}, UserEvent};
 
 /// 三态：加载中 / 已就绪（显示 dsh 页面）/ 出错
 #[derive(Debug)]
@@ -73,28 +73,16 @@ impl App {
     }
 
     pub fn show_error(&mut self, f: Failure) {
-        eprintln!("[dsh-x] error {} -> {}", f.code.as_str(), f.detail);
+        eprintln!("[DSH X] error {} -> {}", f.code.as_str(), f.detail);
         let html = pages::error_page(&f);
         let _ = self.webview.load_html(&html);
         self.ui = Ui::Error(f);
     }
 
-    pub fn show_sleep(&mut self) {
-        let _ = self.webview.load_html(pages::SLEEP);
-        // 2s 后清 back/forward 缓存：页面先得真的卸完，否则上一页仍被整份缓存
-        let p = crate::proxy();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(2000));
-            if let Some(p) = p {
-                let _ = p.send_event(UserEvent::HibernateClear);
-            }
-        });
-    }
-
     // ---------- 导航 ----------
 
     pub fn navigate(&mut self, url: String) {
-        eprintln!("[dsh-x] {} navigate -> {}", crate::stamp(), dsh::redact(&url));
+        eprintln!("[DSH X] {} navigate -> {}", crate::stamp(), auth::redact(&url));
         self.ui = Ui::Ready;
         self.last_url = Some(url.clone());
         self.hibernated = false;
@@ -124,11 +112,12 @@ impl App {
 
     /// 第一阶段：卸载页面（壳还在，dsh 还在跑）
     pub fn hibernate_page(&mut self) {
-        eprintln!("[dsh-x] hibernate: 卸载页面 -> about:blank");
+        eprintln!("[DSH X] hibernate: 卸载页面 -> about:blank");
         self.hibernated = true;
         let _ = self.webview.load_url("about:blank");
-        // 直接再导航到占位页会覆盖 about:blank，所以这里分两步：
-        // 先 about:blank（真正卸载），2s 后再换成可见的「已休眠」占位。
+        // 只卸载页面、不换占位页：窗口本身已经藏起来了，再加载一页只会
+        // 多留一个渲染进程。2s 是等页面真的卸完——否则物理内存还没还回去，
+        // back/forward 里也仍压着上一页的整份快照。
         let p = crate::proxy();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(2000));
@@ -138,7 +127,6 @@ impl App {
             crate::support::metrics::kill_page_process();
             if let Some(p) = p {
                 let _ = p.send_event(UserEvent::HibernateClear);
-                let _ = p.send_event(UserEvent::Sleeped);
             }
         });
     }
@@ -158,11 +146,11 @@ impl App {
                 let responds: bool = objc2::msg_send![bfl, respondsToSelector: objc2::sel!(_clear)];
                 if responds {
                     let _: () = objc2::msg_send![bfl, _clear];
-                    eprintln!("[dsh-x] backForwardList._clear ok");
+                    eprintln!("[DSH X] backForwardList._clear ok");
                 }
             }));
             if let Err(e) = caught {
-                eprintln!("[dsh-x] _clear raised: {e:?}");
+                eprintln!("[DSH X] _clear raised: {e:?}");
             }
         }
     }
@@ -182,15 +170,15 @@ impl App {
         self.tray.set_visible(true);
 
         // dsh 没在跑（崩溃、或被杀）才重拉；否则直接重放上次的带 token 的 URL
-        if dsh::probe(&self.base()) != dsh::Probe::Http {
+        if auth::probe(&self.base()) != auth::Probe::Http {
             self.show_loading();
             // 上一次启动还没结束（还在等 3380 起来）就别再拉一个：
             // 两个抢端口反而两个都起不来（见 supervisor.rs 的 IN_FLIGHT）
             if supervisor::busy() {
-                eprintln!("[dsh-x] wake: 启动还在进行，等它，不再重复拉起");
+                eprintln!("[DSH X] wake: 启动还在进行，等它，不再重复拉起");
                 return;
             }
-            eprintln!("[dsh-x] wake: dsh 不在，重新拉起");
+            eprintln!("[DSH X] wake: dsh 不在，重新拉起");
             supervisor::start(
                 self.cfg.port,
                 self.base(),
@@ -203,7 +191,7 @@ impl App {
         // 只有页面真的被卸载过才需要重新导航。
         // 关窗后短时间再打开（页面还活着）就只是把窗口亮出来，页面状态原样保留。
         if !self.hibernated {
-            eprintln!("[dsh-x] wake: 页面还在，直接显示，不重载");
+            eprintln!("[DSH X] wake: 页面还在，直接显示，不重载");
             return;
         }
         self.hibernated = false;
@@ -213,7 +201,7 @@ impl App {
     }
 
     pub fn hide(&mut self) {
-        eprintln!("[dsh-x] {} hide()", crate::stamp());
+        eprintln!("[DSH X] {} hide()", crate::stamp());
         self.window.set_visible(false);
     }
 
@@ -226,7 +214,7 @@ impl App {
             return;
         }
         self.renderer_retried = true;
-        eprintln!("[dsh-x] 渲染进程终止，静默重载一次");
+        eprintln!("[DSH X] 渲染进程终止，静默重载一次");
         if let Some(url) = self.last_url.clone() {
             let _ = self.webview.load_url(&url);
         } else {
@@ -261,7 +249,7 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         // 里 <webview> 是 DOM 元素，z-index 天然能压住它）。
         .with_initialization_script(include_str!("../../assets/overlay-watch.js"))
         // 自检：DSH_X_GUEST_SMOKE=1 时在真页面里跑一遍 <webview> 往返
-        .with_initialization_script(if std::env::var_os("DSH_X_GUEST_SMOKE").is_some() {
+        .with_initialization_script(if crate::support::env::flag("DSH_X_GUEST_SMOKE") {
             crate::platform::guest::smoke_script()
         } else {
             ""
@@ -273,7 +261,7 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             if is_internal(&url, nav_host.as_deref()) {
                 return true;
             }
-            eprintln!("[dsh-x] 外链交给系统浏览器: {url}");
+            eprintln!("[DSH X] 外链交给系统浏览器: {url}");
             let _ = std::process::Command::new("open").arg(&url).spawn();
             let _ = &p_nav;
             false
@@ -296,15 +284,15 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             // guest 桥（<webview> 模拟）的消息在这里分流；探测日志只在 DSH_X_DEBUG=1 时打
             if crate::platform::guest::handle_ipc(&body) || crate::platform::guest::handle_smoke_ipc(&body) {
                 if crate::debug() {
-                    eprintln!("[dsh-x] ipc(guest): {body}");
+                    eprintln!("[DSH X] ipc(guest): {body}");
                 }
                 return;
             }
             if crate::debug() {
-                eprintln!("[dsh-x] ipc: {body}");
+                eprintln!("[DSH X] ipc: {body}");
             }
             // CUA 授权助手（「系统权限」页里的那块面板）
-            if let Some(cmd) = crate::runtime::cua::CuaCmd::parse(&body) {
+            if let Some(cmd) = crate::cua::helper::CuaCmd::parse(&body) {
                 let _ = p_ipc.send_event(UserEvent::Cua(cmd));
                 return;
             }
@@ -313,17 +301,17 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             }
             // 页面侧的探针（目前是刷新按钮落位后的真实矩形），调试时打到日志里。
             else if let Some(note) = body.split("dshx:log:").nth(1) {
-                eprintln!("[dsh-x] page: {note}");
+                eprintln!("[DSH X] page: {note}");
             }
             // 顶部留白带按下 / 双击：WKWebView 不认 -webkit-app-region，只能回调原生。
             // 拖动必须在这里同步做——转成 UserEvent 之后当前事件已经没了。
             else if body.contains("dshx:drag") {
                 #[cfg(target_os = "macos")]
                 {
-                    let r = crate::app::chrome::drag_now(ns_ptr);
+                    let r = crate::platform::window::drag_now(ns_ptr);
                     // 鼠标每移动一次都会到这里（type=mouseMoved），只在调试时打
                     if crate::debug() {
-                        eprintln!("[dsh-x] 拖动: {r}");
+                        eprintln!("[DSH X] 拖动: {r}");
                     }
                 }
             } else if body.contains("dshx:zoom") {
@@ -338,7 +326,7 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             if let Some(home) = std::env::var_os("HOME") {
                 *path = std::path::PathBuf::from(home).join("Downloads").join(name);
             }
-            eprintln!("[dsh-x] download -> {}", path.display());
+            eprintln!("[DSH X] download -> {}", path.display());
             true
         })
         // 摄像头/麦克风/剪贴板放行，其余走默认
@@ -369,19 +357,21 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         let wk: *mut objc2::runtime::AnyObject = objc2::rc::Retained::as_ptr(&webview.webview())
             as *const _ as *mut _;
         if crate::platform::filedialog::install(wk) {
-            eprintln!("[dsh-x] file dialog ok");
+            eprintln!("[DSH X] file dialog ok");
         } else {
-            eprintln!("[dsh-x] file dialog 未能接管（上传不可用，其它正常）");
+            eprintln!("[DSH X] file dialog 未能接管（上传不可用，其它正常）");
         }
     }
 
     Ok(webview)
 }
 
-/// 什么算「应用内部」：本地回环 + 我们自己的占位页
-/// 是不是我们自己的页面。除了回环，还要认 DSH_X_HOST 绑的那张网卡的地址——
-/// 否则绑了局域网 IP 之后，连首屏都会被当成外链丢给系统浏览器。
-fn is_internal(url: &str, host: Option<&str>) -> bool {
+/// 什么算「应用内部」：本地回环、`DSH_X_HOST` 绑的那张网卡的地址，
+/// 以及我们自己的占位页。
+///
+/// 远程模式下页面地址是 `http://<网卡 IP>:<port>`，不认它的话首屏会被
+/// 当成外链丢给系统浏览器；认证探测也会漏掉这一整类页面。
+pub fn is_internal(url: &str, host: Option<&str>) -> bool {
     url.starts_with("http://127.0.0.1")
         || url.starts_with("http://localhost")
         || url.starts_with("http://[::1]")
@@ -427,6 +417,6 @@ pub fn hide_titlebar(window: &Window) {
         // NSWindowTitleHidden = 1
         let _: () = objc2::msg_send![ns, setTitleVisibility: 1isize];
         let _: () = objc2::msg_send![ns, setHasShadow: objc2::runtime::Bool::YES];
-        eprintln!("[dsh-x] 标题栏已隐藏（保留红绿灯）");
+        eprintln!("[DSH X] 标题栏已隐藏（保留红绿灯）");
     }
 }

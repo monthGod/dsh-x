@@ -19,7 +19,7 @@ pub fn rss_kb(pid: u32) -> Option<u64> {
 }
 
 /// footprint（KB）—— 与活动监视器同源。
-/// `footprint -p PID` 的表头形如：`dsh-x [6360]: 64-bit    Footprint: 29 MB`
+/// `footprint -p PID` 的表头形如：`DSH X [6360]: 64-bit    Footprint: 29 MB`
 pub fn footprint_kb(pid: u32) -> Option<u64> {
     let out = Command::new("footprint")
         .args(["-p", &pid.to_string()])
@@ -95,7 +95,7 @@ pub fn kill_page_process() -> bool {
     let ok = unsafe { libc::kill(pid as i32, libc::SIGKILL) } == 0;
     if ok {
         PAGE_PID.store(0, std::sync::atomic::Ordering::Relaxed);
-        eprintln!("[dsh-x] 已结束页面进程 pid={pid}");
+        eprintln!("[DSH X] 已结束页面进程 pid={pid}");
     }
     ok
 }
@@ -122,7 +122,7 @@ fn refresh_page_pid() {
     let wk = WK.load(std::sync::atomic::Ordering::Relaxed);
     if let Some(pid) = page_pid_from_webview(wk) {
         if PAGE_PID.swap(pid, std::sync::atomic::Ordering::Relaxed) != pid {
-            eprintln!("[dsh-x] page pid={pid}");
+            eprintln!("[DSH X] page pid={pid}");
         }
     }
 }

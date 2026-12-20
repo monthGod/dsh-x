@@ -38,7 +38,7 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
     let applied = apply_to_all(on);
     eprintln!(
-        "[dsh-x] 开发者功能{}（已作用 {} 个 webview）",
+        "[DSH X] 开发者功能{}（已作用 {} 个 webview）",
         if on { "已开启" } else { "已关闭" },
         applied
     );
@@ -125,11 +125,11 @@ pub fn open_inspector() {
 
     for view in views {
         if show_inspector(view) {
-            eprintln!("[dsh-x] 已打开网页检查器");
+            eprintln!("[DSH X] 已打开网页检查器");
             return;
         }
     }
-    eprintln!("[dsh-x] 打不开检查器：先勾选「开发者功能」，或右键页面选「检查元素」");
+    eprintln!("[DSH X] 打不开检查器：先勾选「开发者功能」，或右键页面选「检查元素」");
 }
 
 fn show_inspector(view: *mut AnyObject) -> bool {
@@ -146,15 +146,14 @@ fn show_inspector(view: *mut AnyObject) -> bool {
 
 /// 日志文件路径（run() 里把 stdout/stderr 落到这里）
 pub fn log_path() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").unwrap_or_default();
-    std::path::PathBuf::from(home).join("Library/Logs/DSH X/dsh-x.log")
+    crate::support::paths::log_file().unwrap_or_default()
 }
 
 /// 在 Finder 里显示日志文件（不打开编辑器，避免又拉一个进程）
 pub fn open_log() {
     let path = log_path();
     if !path.exists() {
-        eprintln!("[dsh-x] 日志文件还不存在: {}", path.display());
+        eprintln!("[DSH X] 日志文件还不存在: {}", path.display());
         return;
     }
     let _ = std::process::Command::new("open")
@@ -163,9 +162,12 @@ pub fn open_log() {
         .spawn();
 }
 
-/// 把一段诊断信息塞进剪贴板，方便贴给模型/issue
-pub fn copy_diagnostics() -> String {
-    let text = diagnostics();
+/// 把一段诊断信息塞进剪贴板，方便贴给模型/issue。
+///
+/// `remote_url` 由调用方（main）传入：读 `url.txt` 属于 host 层的事，
+/// platform 不能反向依赖 host。
+pub fn copy_diagnostics(remote_url: Option<&str>) -> String {
+    let text = diagnostics(remote_url);
     let mut child = std::process::Command::new("pbcopy")
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -174,13 +176,20 @@ pub fn copy_diagnostics() -> String {
         use std::io::Write;
         let _ = c.stdin.as_mut().map(|w| w.write_all(text.as_bytes()));
     }
-    eprintln!("[dsh-x] 诊断信息已复制（{} 字节）", text.len());
+    eprintln!("[DSH X] 诊断信息已复制（{} 字节）", text.len());
     text
 }
 
-fn diagnostics() -> String {
+fn diagnostics(remote_url: Option<&str>) -> String {
     let mut out = String::new();
-    out.push_str(&format!("dsh-x {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!(
+        "DSH X {}（crate dshx）\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str(&format!(
+        "CUA helper: {}\n",
+        crate::cua::helper::status().summary()
+    ));
     out.push_str(&format!(
         "macOS {}.{}.{}\n",
         macos_version().0,
@@ -217,11 +226,11 @@ fn diagnostics() -> String {
             show(inspectable)
         ));
     }
-    if let Some(url) = crate::runtime::dsh::saved_url() {
+    if let Some(url) = remote_url {
         // token 是访问凭证，贴到 issue 里等于把本机 dsh 交出去，只留地址
         let shown = match url.split_once("?") {
             Some((base, _)) => format!("{base}?token=***"),
-            None => url,
+            None => url.to_string(),
         };
         out.push_str(&format!("dsh: {shown}\n"));
     }

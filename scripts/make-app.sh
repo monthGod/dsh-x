@@ -1,12 +1,12 @@
 #!/bin/bash
-# 把 dsh-x 打成一个独立 .app：
+# 把 DSH X 打成一个独立 .app：
 #   target/dist/DSH X.app/Contents/MacOS/DSH X                 release 二进制（~1.2MB）
-#   target/dist/DSH X.app/Contents/Resources/AppIcon.icns      图标（DSH NEXT 鲸尾）
+#   target/dist/DSH X.app/Contents/Resources/AppIcon.icns      图标
 #
 # 可执行文件名带空格（= 活动监视器里的进程名），引用时记得加引号。
 #
 # 默认**内置** plugins/dsh-deepseek-chat（fork）：包内这份是权威副本，启动时由
-# src/runtime/embed.rs 按内容指纹装进 profile；profile 里已有同一份就一个字节
+# src/host/embed.rs 按内容指纹装进 profile；profile 里已有同一份就一个字节
 # 都不动，已有更新版本则保留用户的。想回到"插件归 dsh 自己管"的形态用 --no-embed。
 #
 # 用法: ./scripts/make-app.sh [--skip-build] [--embed|--no-embed]
@@ -15,7 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 APP="$ROOT/target/dist/DSH X.app"
-BIN="$ROOT/target/release/dsh-x"
+BIN="$ROOT/target/release/dshx"
 PLUGIN_SRC="$ROOT/plugins/dsh-deepseek-chat"
 
 SKIP_BUILD=0
@@ -130,8 +130,8 @@ if [ "$EMBED" = 1 ] && [ -d "$PLUGIN_SRC/lib" ]; then
 
   # 兜底用的 patch：只有 profile 里没有这个 bundle 时才会用到（src/embed.rs 决定加不加）
   cat > "$APP/Contents/Resources/embed/embed.patch.yml" <<'YML'
-# 由 dsh-x.app 内置的兜底层：把 App 包内的 dsh-deepseek-chat 插进插件树。
-# 只有 profile 里没有安装同名 bundle 时，dsh-x 才会把本文件传给 dsh --patch。
+# 由 DSH X.app 内置的兜底层：把 App 包内的 dsh-deepseek-chat 插进插件树。
+# 只有 profile 里没有安装同名 bundle 时，DSH X 才会把本文件传给 dsh --patch。
 - insert:
     - id: deepseek-chat
       name: ./dsh-deepseek-chat

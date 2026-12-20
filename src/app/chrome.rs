@@ -36,7 +36,7 @@ const CUA_JS: &str = include_str!("../../assets/js/cua-panel.js");
 pub fn init_script() -> String {
     let css = include_str!("../../assets/desktop-next-window-controls.css");
     INIT_JS
-        .replace("__DSHX_CSS__", &js_str(css))
+        .replace("__DSHX_CSS__", &crate::support::js::js_str(css))
         .replace("__DSHX_TOP__", &TOP_CLEARANCE.to_string())
 }
 
@@ -45,31 +45,11 @@ pub fn cua_script() -> &'static str {
     CUA_JS
 }
 
-/// 转义成 JS 双引号字符串字面量。
-pub fn js_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// 全屏状态变化时通知页面（对应 NEXT 的 `syncWindowFullscreen()`）。
 pub fn sync_fullscreen(webview: &wry::WebView, on: bool) {
     let js = format!("window.__dshxFullscreen && window.__dshxFullscreen({on});");
     if let Err(e) = webview.evaluate_script(&js) {
-        eprintln!("[dsh-x] 全屏标记同步失败: {e}");
+        eprintln!("[DSH X] 全屏标记同步失败: {e}");
     }
 }
 
@@ -103,7 +83,7 @@ unsafe fn remove_reload_items(menu: *mut objc2::runtime::AnyObject) {
         if by_action || by_title {
             let title: *mut AnyObject = unsafe { msg_send![item, title] };
             eprintln!(
-                "[dsh-x] 右键菜单摘下: {} (action={:?})",
+                "[DSH X] 右键菜单摘下: {} (action={:?})",
                 unsafe { ns_string(title) },
                 action.map(|s| s.name().to_string_lossy().to_string())
             );
@@ -191,7 +171,7 @@ pub fn strip_context_menu_reload(_window: *mut objc2::runtime::AnyObject) {
 
     unsafe {
         let Some(cls) = AnyClass::get(c"NSMenu") else {
-            eprintln!("[dsh-x] 找不到 NSMenu");
+            eprintln!("[DSH X] 找不到 NSMenu");
             return;
         };
         if INSTALLED.swap(true, Ordering::SeqCst) {
@@ -210,7 +190,7 @@ pub fn strip_context_menu_reload(_window: *mut objc2::runtime::AnyObject) {
             let _: Imp = method.set_implementation(imp);
             let _ = ORIG_CTX.set(orig);
             let _ = types;
-            eprintln!("[dsh-x] 右键菜单已接管: +popUpContextMenu:withEvent:forView:");
+            eprintln!("[DSH X] 右键菜单已接管: +popUpContextMenu:withEvent:forView:");
         }
 
         // +popUpMenuPositioningItem:atLocation:inView:
@@ -222,7 +202,7 @@ pub fn strip_context_menu_reload(_window: *mut objc2::runtime::AnyObject) {
             let method = &*(m_pos as *const objc2::runtime::Method);
             let _: Imp = method.set_implementation(imp);
             let _ = ORIG_POS.set(orig);
-            eprintln!("[dsh-x] 右键菜单已接管: +popUpMenuPositioningItem:atLocation:inView:");
+            eprintln!("[DSH X] 右键菜单已接管: +popUpMenuPositioningItem:atLocation:inView:");
         }
 
         let _ = meta;
@@ -317,7 +297,7 @@ pub fn dump_traffic_lights(window: &tao::window::Window, tag: &str) {
             b.size.height
         };
         eprintln!(
-            "[dsh-x] 红绿灯 {} 距顶 {:.1}pt 距左 {:.1}pt (frame {:.1},{:.1})",
+            "[DSH X] 红绿灯 {} 距顶 {:.1}pt 距左 {:.1}pt (frame {:.1},{:.1})",
             tag,
             h - f.origin.y - f.size.height,
             f.origin.x,
@@ -404,7 +384,7 @@ pub fn watch_resize(window: &tao::window::Window) {
             usingBlock: &*block
         ];
         if token.is_null() {
-            eprintln!("[dsh-x] 尺寸监听失败：addObserver 返回 nil");
+            eprintln!("[DSH X] 尺寸监听失败：addObserver 返回 nil");
             return;
         }
         // 观察者与 block 都要活到进程结束（NSNotificationCenter 会持有 block，这里再钉住 block 本体）
@@ -441,7 +421,7 @@ pub fn reposition(window: &tao::window::Window, tag: Option<&str>) {
             };
             if let Some(tag) = tag {
                 eprintln!(
-                    "[dsh-x] 红绿灯 {tag} frame=({:.1},{:.1}) 距顶 {:.1}pt 距左 {:.1}pt",
+                    "[DSH X] 红绿灯 {tag} frame=({:.1},{:.1}) 距顶 {:.1}pt 距左 {:.1}pt",
                     f.origin.x,
                     f.origin.y,
                     h - f.origin.y - f.size.height,
@@ -449,39 +429,6 @@ pub fn reposition(window: &tao::window::Window, tag: Option<&str>) {
                 );
             }
         }
-    }
-}
-
-/// 用当前正在派发的 AppKit 事件立刻开始窗口拖动。
-///
-/// 为什么不在事件循环里调 `tao::Window::drag_window()`：`postMessage` 虽然是同步回调，
-/// 但我们把拖动请求转成了 `UserEvent`，等事件循环处理时 `NSApp.currentEvent` 已经是 nil，
-/// tao 只会打一行 `Cannot drag the window: there is no current event` 然后什么都不做。
-#[cfg(target_os = "macos")]
-pub fn drag_now(ns_window: usize) -> String {
-    use objc2::runtime::AnyObject;
-
-    unsafe {
-        let app: *mut AnyObject =
-            objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
-        if app.is_null() {
-            return "拿不到 NSApplication".to_string();
-        }
-        let event: *mut AnyObject = objc2::msg_send![app, currentEvent];
-        if event.is_null() {
-            return "currentEvent=nil（拖动会失败）".to_string();
-        }
-        let kind: i64 = objc2::msg_send![event, type];
-        // 1 = leftMouseDown，6 = leftMouseDragged；别的事件（比如 AppKit 定义事件）不去碰
-        if kind != 1 && kind != 6 {
-            return format!("跳过：currentEvent type={kind}");
-        }
-        let ns = ns_window as *mut AnyObject;
-        if ns.is_null() {
-            return "窗口指针为空".to_string();
-        }
-        let _: () = objc2::msg_send![ns, performWindowDragWithEvent: event];
-        format!("已开始拖动（event type={kind}）")
     }
 }
 
@@ -507,7 +454,7 @@ pub fn dump_hierarchy(window: &tao::window::Window) {
         let active: bool = objc2::msg_send![app, isActive];
         let moved: bool = objc2::msg_send![ns, acceptsMouseMovedEvents];
         eprintln!(
-            "[dsh-x] 诊断 key={key} main={main} appActive={active} acceptsMouseMoved={moved}"
+            "[DSH X] 诊断 key={key} main={main} appActive={active} acceptsMouseMoved={moved}"
         );
 
         let btn: *mut AnyObject = objc2::msg_send![ns, standardWindowButton: 0isize];
@@ -531,7 +478,7 @@ pub fn dump_hierarchy(window: &tao::window::Window) {
                 let nm = if nm.is_null() { "?".to_string() } else { std::ffi::CStr::from_ptr(nm).to_string_lossy().into_owned() };
                 (c, nm)
             };
-            eprintln!("[dsh-x] 关闭键 hidden={hidden} trackingAreas={n_track} 父视图={sv_cls} 父 trackingAreas={sv_track}");
+            eprintln!("[DSH X] 关闭键 hidden={hidden} trackingAreas={n_track} 父视图={sv_cls} 父 trackingAreas={sv_track}");
         }
 
         // theme frame 的子视图顺序：index 越大越靠上（后加的在上层）
@@ -553,11 +500,11 @@ pub fn dump_hierarchy(window: &tao::window::Window) {
             std::ffi::CStr::from_ptr(vname).to_string_lossy().into_owned()
         };
         let policy: i64 = objc2::msg_send![app, activationPolicy];
-        eprintln!("[dsh-x] contentView={vname} activationPolicy={policy}");
+        eprintln!("[DSH X] contentView={vname} activationPolicy={policy}");
 
         let subs: *mut AnyObject = objc2::msg_send![frame_view, subviews];
         let n: usize = if subs.is_null() { 0 } else { objc2::msg_send![subs, count] };
-        eprintln!("[dsh-x] theme 子视图数={n}");
+        eprintln!("[DSH X] theme 子视图数={n}");
         for i in 0..n {
             let sv: *mut AnyObject = objc2::msg_send![subs, objectAtIndex: i];
             if sv.is_null() {
@@ -573,7 +520,7 @@ pub fn dump_hierarchy(window: &tao::window::Window) {
             };
             let f: CGRect = objc2::msg_send![sv, frame];
             eprintln!(
-                "[dsh-x] theme[{}] {name} frame=({:.0},{:.0},{:.0},{:.0})",
+                "[DSH X] theme[{}] {name} frame=({:.0},{:.0},{:.0},{:.0})",
                 i, f.origin.x, f.origin.y, f.size.width, f.size.height
             );
         }
@@ -600,7 +547,7 @@ pub fn dump_tracking(window: &tao::window::Window) {
         let sv: *mut AnyObject = objc2::msg_send![btn, superview];
         let b: CGRect = objc2::msg_send![sv, bounds];
         eprintln!(
-            "[dsh-x] 关闭键 frame=({:.1},{:.1},{:.1},{:.1}) 父 bounds=({:.1},{:.1})",
+            "[DSH X] 关闭键 frame=({:.1},{:.1},{:.1},{:.1}) 父 bounds=({:.1},{:.1})",
             f.origin.x, f.origin.y, f.size.width, f.size.height, b.size.width, b.size.height
         );
         let ta: *mut AnyObject = objc2::msg_send![sv, trackingAreas];
@@ -612,7 +559,7 @@ pub fn dump_tracking(window: &tao::window::Window) {
             }
             let r: CGRect = objc2::msg_send![area, rect];
             eprintln!(
-                "[dsh-x] 跟踪区[{i}] rect=({:.1},{:.1},{:.1},{:.1})",
+                "[DSH X] 跟踪区[{i}] rect=({:.1},{:.1},{:.1},{:.1})",
                 r.origin.x, r.origin.y, r.size.width, r.size.height
             );
         }

@@ -60,7 +60,7 @@ pub fn pop_menu() {
         if ok {
             let t0 = std::time::Instant::now();
             let _: () = objc2::msg_send![item, popUpStatusItemMenu: menu];
-            eprintln!("[dsh-x] 下拉菜单关闭，共展示 {}ms", t0.elapsed().as_millis());
+            eprintln!("[DSH X] 下拉菜单关闭，共展示 {}ms", t0.elapsed().as_millis());
         }
     }
 }

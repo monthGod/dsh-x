@@ -6,8 +6,8 @@ HIDE_AFTER="${2:-10}"
 HIBERNATE_AFTER="${3:-10}"
 WATCH="${4:-180}"
 
-BIN="./target/release/dsh-x"
-LOG="/tmp/dsh-x-hib.log"
+BIN="./target/release/dshx"
+LOG="/tmp/dshx-hib.log"
 : > "$LOG"
 
 snap() { ps -ax -o pid=,comm= | grep -E "com\.apple\.WebKit\.(WebContent|GPU|Networking)" | awk '{print $1}' | sort -u; }
@@ -47,6 +47,6 @@ while [ "$t" -lt "$WATCH" ]; do
 done
 
 echo "--- 日志 ---"
-grep -E "dsh-x\]" "$LOG" | tail -6
+grep -E "DSH X\]" "$LOG" | tail -6
 kill "$APP" 2>/dev/null
 pkill -f "web --no-open --port $PORT" 2>/dev/null

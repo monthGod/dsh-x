@@ -1,4 +1,7 @@
-# dsh-x：Rust + WKWebView 的 macOS 桌面壳（方案）
+# DSH X：Rust + WKWebView 的 macOS 桌面壳（方案，v1 历史稿）
+
+> **历史文档**：成文时产品名/包名是 `dsh-x`，文中出现的 `dsh-x`（含命令与实测记录）
+> 都是当时的原样，保留不改；当前 crate 名 `dshx`、产品名 `DSH X`，现状以 README 为准。
 
 > 状态：**P0 spike 已完成并实测（见 §3），方案按实测修正；P1 起待继续**
 > 参考实现：`last/`（dsh-skin，Electron 37）

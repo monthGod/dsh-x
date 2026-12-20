@@ -15,13 +15,13 @@ use objc2::rc::Retained;
 use objc2::runtime::NSObjectProtocol;
 use objc2::{define_class, msg_send, AnyThread, MainThreadOnly, MainThreadMarker};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSEvent,
+    NSAccessibility, NSBezierPath, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSEvent,
     NSGraphicsContext, NSFont, NSImage, NSShadow, NSTextField, NSImageView, NSBitmapImageRep, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSWindow, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use crate::runtime::cua_feed::CuaEvent;
+use crate::cua::feed::CuaEvent;
 
 /// 预览框尺寸（16:10，够看清 agent 点了哪）。
 pub const W: f64 = 360.0;
@@ -293,7 +293,6 @@ impl PreviewBox {
 
 /// 浮窗句柄。真正的状态在 `STATE` 里，这里只持有视图引用。
 pub struct Preview {
-    #[allow(dead_code)]
     box_view: Retained<PreviewBox>,
     label: Retained<NSTextField>,
     mtm: MainThreadMarker,
@@ -309,10 +308,7 @@ pub struct Preview {
 
 /// 实时流开关：默认开，`DSH_X_PREVIEW_LIVE=0` 关掉（只留截图事件流）。
 pub fn live_enabled() -> bool {
-    !matches!(
-        std::env::var("DSH_X_PREVIEW_LIVE").as_deref(),
-        Ok("0") | Ok("off") | Ok("false")
-    )
+    crate::support::env::flag_or("DSH_X_PREVIEW_LIVE", true)
 }
 
 /// 实时抓帧间隔。500ms 够看清操作落点，又把 CGWindowListCreateImage 的
@@ -331,7 +327,7 @@ impl Preview {
         let window: &NSWindow = unsafe { &*(parent as *const NSWindow) };
         let content: Retained<NSView> = window.contentView()?;
         // 排障口：DSH_X_DEBUG=1 时打出窗口号，便于 screencapture -l 只截自己
-        if std::env::var_os("DSH_X_DEBUG").is_some() {
+        if crate::support::env::flag("DSH_X_DEBUG") {
             eprintln!("[preview] win {} bounds {:?}", window.windowNumber(), content.bounds());
         }
 
@@ -343,6 +339,9 @@ impl Preview {
 
         let box_view = PreviewBox::new(mtm, frame);
         box_view.setHidden(true);
+        // 浮窗对 VoiceOver 的读法：标题 + 当前在看哪个应用（名字变化时同步，
+        // 见 `sync_label`）。视觉参数一律不动。
+        box_view.setAccessibilityLabel(Some(&NSString::from_str("DSH X 预览")));
 
 
 
@@ -435,7 +434,6 @@ impl Preview {
     }
 
     /// 实时流（B）：直接把一帧挂上去。
-    #[allow(dead_code)]
     pub fn on_frame(&mut self, img: &NSImage) {
         if STATE.with(|s| s.borrow().closed) {
             return;
@@ -470,7 +468,6 @@ impl Preview {
         });
         if changed {
             self.sync_label();
-            self.sync_label();
             self.box_view.setNeedsDisplay(true);
         }
     }
@@ -486,6 +483,13 @@ impl Preview {
     /// 把底部名字标签的文案与位置同步到当前框。
     fn sync_label(&mut self) {
         let text = STATE.with(|s| s.borrow().target.clone());
+        // 无障碍标签跟着应用名走（名字没变时 set_target_name 不会调进来）
+        let ax = match text.as_deref() {
+            Some(t) if !t.is_empty() => format!("DSH X 预览：{t}"),
+            _ => "DSH X 预览".to_string(),
+        };
+        self.box_view
+            .setAccessibilityLabel(Some(&NSString::from_str(&ax)));
         {
             let lbl = &self.label;
             lbl.setStringValue(&NSString::from_str(text.as_deref().unwrap_or("")));
@@ -562,7 +566,7 @@ impl Preview {
                 st.pos = Some((x, y));
                 st.last_size = Some((bw, bh));
             });
-            if std::env::var_os("DSH_X_DEBUG").is_some() {
+            if crate::support::env::flag("DSH_X_DEBUG") {
                 eprintln!("[preview] 位置 ({x:.0},{y:.0}) 尺寸 ({bw:.0},{bh:.0})");
             }
             self.box_view
@@ -629,7 +633,7 @@ impl Preview {
         // 主线程 runloop 里被反复调用（没有自己的 pool），不手动收就会一路攒到
         // 几十上百 MB —— 打包后「一开就 178MB」的大头就是它。
         objc2::rc::autoreleasepool(|_pool| {
-            if let Some(img) = crate::app::live::capture(pid, self.mtm) {
+            if let Some(img) = crate::platform::live::capture(pid, self.mtm) {
                 self.on_frame(&img);
             }
         });
