@@ -140,6 +140,18 @@ else
   echo "==> 跳过内置插件"
 fi
 
+# ---------------------------------------------------------------- 拖拽插件
+# 拖入文件夹 → 添加工作区：壳启动时把这份插件写进 dsh --patch 的覆盖层。
+# bridge.rs 按 Contents/Resources/embed/<名>/index.js 找它，文件缺一个就退回
+# 「不接管拖拽」，所以这里必须成对拷。
+DROP_SRC="$ROOT/plugins/dshx-workspace-drop"
+if [ -d "$DROP_SRC" ]; then
+  DROP_DEST="$APP/Contents/Resources/embed/dshx-workspace-drop"
+  echo "==> 拖拽插件 dshx-workspace-drop"
+  mkdir -p "$DROP_DEST"
+  cp "$DROP_SRC/package.json" "$DROP_SRC/index.js" "$DROP_SRC/client.js" "$DROP_DEST/"
+fi
+
 # ---------------------------------------------------------------- 签名
 # 没有开发者证书就 ad-hoc 签名：本机自用足够，分发给别人需要真证书 + 公证。
 echo "==> ad-hoc 签名"

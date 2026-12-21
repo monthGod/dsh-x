@@ -47,6 +47,8 @@ pub enum UserEvent {
     Waiting,
     /// 页面加载完成（只关心不带 token 的复用路径）
     PageLoaded(String),
+    /// 调试：页面稳定后打印一遍视图树（找拖拽落点）
+    DebugDumpViews,
     /// 认证探测结果
     AuthProbe(bool),
     /// 休眠第二步：清 bfcache
@@ -75,6 +77,12 @@ pub enum UserEvent {
     CuaPreview(cua::feed::CuaEvent),
     /// 「复制远程访问链接」失败后 3 秒恢复菜单项
     CopyUrlRestore,
+    /// 拖入窗口的文件夹（原生拖拽拦截转来的绝对路径）→ 添加工作区
+    FolderDrop(String),
+    /// 页面在 drop 事件里报「这次拖的有文件夹」，路径取拦截时记下的那份
+    DropFromPage,
+    /// 页面还不肯收文件拖拽时，隔几秒再扫一次拖拽目的地
+    RescanDrop,
     /// 仅测试用：自动隐藏
     AutoHide,
 }
@@ -276,6 +284,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tray = tray::Tray::install();
 
     let mut shell = App::new(window, webview, cfg, tray);
+
+    // 拖拽文件夹 → 添加工作区。原生拦截（platform::drop）只在 macOS 上有，
+    // 装不上就是「拖拽没反应」，其余功能一概不受影响。
+    #[cfg(target_os = "macos")]
+    {
+        let armed = shell.rescan_drop();
+        eprintln!(
+            "[DSH X] 拖拽文件夹 → 添加工作区: {}",
+            if armed { "已接管" } else { "未能接管（保持原生行为）" }
+        );
+    }
 
     // CUA 预览浮窗：纯 AppKit（NSVisualEffectView + NSTextField），不起第二个 webview，
     // 因此没有额外的 WebContent 进程。数据来自会话日志 + attachment，不碰 TCC。
@@ -506,8 +525,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         use tao::platform::macos::WindowExtMacOS;
                         let ns = shell.window.ns_window() as *mut objc2::runtime::AnyObject;
                         chrome::strip_context_menu_reload(ns);
+                        // 拖拽拦截要在页面真正建出 WKContentView 之后再扫一遍。
+                        // 但 WebKit 要等页面自己注册 file-url 拖拽类型之后才实现
+                        // `draggingEntered:`，装早了会扫不到——没装上就按退避重试。
+                        if !shell.rescan_drop() {
+                            let p4 = proxy.clone();
+                            std::thread::spawn(move || {
+                                for delay in [2_000u64, 4_000, 8_000, 12_000, 20_000] {
+                                    std::thread::sleep(Duration::from_millis(delay));
+                                    if p4.send_event(UserEvent::RescanDrop).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    // 自检：DSH_X_DROP_TEST=<文件夹绝对路径>，页面起来后当作一次
+                    // 拖入处理（只验证「拖进来之后」那半段，不模拟原生拖拽）。
+                    if is_internal && is_http && crate::support::env::flag("DSH_X_DEBUG") {
+                        let p3 = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(7000));
+                            let _ = p3.send_event(UserEvent::DebugDumpViews);
+                        });
+                    }
+                    if is_internal && is_http {
+                        if let Some(dir) = crate::support::env::opt("DSH_X_DROP_TEST") {
+                            let p2 = proxy.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(3000));
+                                let _ = p2.send_event(UserEvent::FolderDrop(dir));
+                            });
+                        }
                     }
                 }
+                UserEvent::FolderDrop(path) => shell.add_workspace(&path),
+                UserEvent::DropFromPage => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let found = match crate::platform::drop::take_drag_folder() {
+                            Some(path) => Some((path, "拦截")),
+                            None => crate::platform::drop::drag_folder().map(|p| (p, "现场")),
+                        };
+                        match found {
+                            Some((path, from)) => {
+                                eprintln!("[DSH X] 页面拖入文件夹({from}) -> {path}");
+                                shell.add_workspace(&path);
+                            }
+                            None => eprintln!("[DSH X] 页面拖入文件夹: 读不到路径"),
+                        }
+                    }
+                }
+                UserEvent::RescanDrop => {
+                    shell.rescan_drop();
+                }
+                UserEvent::DebugDumpViews => shell.dump_views(),
                 UserEvent::AuthProbe(true) => {
                     eprintln!("[DSH X] 复用失败（页面要求认证），改为自己拉起 dsh");
                     // 端口上如果蹲着一个孤儿 dsh，先回收（只杀 dsh.pid/dsh.port

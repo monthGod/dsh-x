@@ -1,4 +1,10 @@
 //! 拉起 dsh 子进程：参数、环境变量、独立进程组。
+//!
+//! 参数顺序有个坑：`--patch` / `--profile` 是**启动器**的参数，必须排在
+//! `web` 之前。写成 `dsh web --no-open --port P --patch …` 会被 app 当成
+//! 未知选项直接退出；`dsh --patch x.yml web` 又会被要求补 `--profile`。
+//! 现状是插件可用时用 `--profile web --patch … --no-open --port P`（不给
+//! 位置参数，app 由 profile 决定），插件不可用时退回原来的 `web …`。
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -10,7 +16,13 @@ pub fn spawn_dsh(bin: &PathBuf, port: u16, host: Option<&str>) -> std::io::Resul
     use std::os::unix::process::CommandExt;
 
     let mut cmd = Command::new(bin);
-    cmd.args(["web"]);
+    // 拖拽桥：能挂上就用 `--profile web --patch <覆盖层>`，挂不上走原生
+    let launcher = crate::host::bridge::launcher_args();
+    if launcher.is_empty() {
+        cmd.args(["web"]);
+    } else {
+        cmd.args(&launcher);
+    }
     // 不注入 CUA 叠加配置：直接用 dsh 包里自带的
     // native/bin/darwin-<arch>/<hash>/DSH Computer Use.app。
     cmd.args(["--no-open", "--port", &port.to_string()]);

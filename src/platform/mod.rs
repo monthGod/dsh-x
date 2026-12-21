@@ -3,6 +3,7 @@
 //! 换成别的平台时，这一层就是唯一需要整体替换的地方。
 
 pub mod devtools;
+pub mod drop;
 pub mod filedialog;
 pub mod guest;
 pub mod live;

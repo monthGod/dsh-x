@@ -93,6 +93,73 @@ impl App {
         }
     }
 
+    // ---------- 拖拽文件夹 → 添加工作区 ----------
+
+    /// 把拖进窗口的文件夹交给页面里的「添加工作区」接口。
+    ///
+    /// 页面里的接口由壳自带的 `dshx-workspace-drop` 插件挂出（见 host/bridge.rs）：
+    /// `globalThis.__dshxShell.addWorkspace(path)` → `workspaces.create({path})` +
+    /// `uiWorkspace.openWorkspace(workspaceId)`。和界面上点「添加工作区」走同一条路。
+    ///
+    /// 页面还没起来（占位页/错误页/dsh 没带桥）时接口不存在：只记一行日志，
+    /// 不弹错误页——拖拽失败不该打断正常使用。
+    pub fn add_workspace(&mut self, path: &str) {
+        // 先探一下再调用：没有桥时直接返回状态串，日志里能一眼看出原因
+        let js = format!(
+            "(function() {{\
+               var bridge = globalThis.__dshxShell;\
+               if (!bridge || typeof bridge.addWorkspace !== 'function') return 'bridge-missing';\
+               try {{\
+                 bridge.addWorkspace({path}).then(\
+                   function (id) {{ console.log('[DSH X] 已添加工作区', id); }},\
+                   function (error) {{ console.error('[DSH X] 添加工作区失败', error); }}\
+                 );\
+                 return 'ok';\
+               }} catch (error) {{ return 'threw: ' + error; }}\
+             }})()",
+            path = crate::support::js::js_str(path),
+        );
+        let _ = self.webview
+            .evaluate_script_with_callback(&js, move |out| {
+                eprintln!("[DSH X] 拖入文件夹 → 添加工作区: {out}");
+            });
+    }
+
+    /// 调试：打印视图树（类名 + 层级），回答「拖拽落在哪一层」。
+    #[cfg(target_os = "macos")]
+    pub fn dump_views(&self) {
+        use tao::platform::macos::WindowExtMacOS;
+        let ns = self.window.ns_window() as *mut objc2::runtime::AnyObject;
+        crate::platform::drop::dump_content_view(ns);
+    }
+
+    /// 非 macOS 上没有可打印的视图树。
+    #[cfg(not(target_os = "macos"))]
+    pub fn dump_views(&self) {}
+
+    /// 给窗口里的所有 web 视图装上「拖拽文件夹」拦截（幂等，页面重排后再调一次）。
+    #[cfg(target_os = "macos")]
+    pub fn rescan_drop(&mut self) -> bool {
+        use tao::platform::macos::WindowExtMacOS;
+
+        // 从窗口的 contentView 起往下装，而不是只装 webview 子树：实测
+        // webview 的子视图里没有 WKContentView，拖拽可能落在 wry 自己的
+        // 容器视图（WryWebViewParent）上——只装 webview 会一行日志都没有。
+        let wk: *mut objc2::runtime::AnyObject =
+            self.window.ns_window() as *mut objc2::runtime::AnyObject;
+        let wk: *mut objc2::runtime::AnyObject = unsafe {
+            let content: *mut objc2::runtime::AnyObject = objc2::msg_send![wk, contentView];
+            if content.is_null() { wk } else { content }
+        };
+        // 只给 WebKit 的拖拽目的地包一层，顺手记下路径
+        crate::platform::drop::intercept_drag_destination(wk)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn rescan_drop(&mut self) -> bool {
+        false
+    }
+
     /// 复用路径的认证探测：页面若停在「authentication required」就回落到自己拉起
     pub fn probe_auth(&mut self, proxy: &EventLoopProxy<UserEvent>) {
         if !self.auth_probe_armed {
@@ -293,6 +360,12 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             // CUA 授权助手（「系统权限」页里的那块面板）
             if let Some(cmd) = crate::cua::helper::CuaCmd::parse(&body) {
                 let _ = p_ipc.send_event(UserEvent::Cua(cmd));
+                return;
+            }
+            // 页面 drop 里问「这次拖的是哪个文件夹」：路径由原生拦截记下，
+            // 这里只排一个事件回主循环，顺手把它取出来交给工作区。
+            if body.contains("dshx:dropfolder") {
+                let _ = p_ipc.send_event(UserEvent::DropFromPage);
                 return;
             }
             if body.contains("dshx:retry") {

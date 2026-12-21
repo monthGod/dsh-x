@@ -250,9 +250,56 @@ open "target/dist/DSH X.app"
 - **ad-hoc 签名**（`codesign --force --deep --sign -`）：没有开发者证书也能跑，但每次重新
   构建签名都会变。**TCC 授权（屏幕录制 / 辅助功能）认的是签名 + bundle id + 路径**：
   换构建、换路径（例如从 `target/dist` 换到 `/Applications`）都要重新授权一次。
+- **拖拽插件**：`plugins/dshx-workspace-drop` 会被复制到
+  `Contents/Resources/embed/dshx-workspace-drop/`（`package.json` / `index.js` / `client.js`
+  三个文件，缺一个就退回「不接管拖拽」）。源码树里直接 `cargo run` 时走
+  `plugins/` 那份，不需要打包。
 - 安装建议：拖进 `/Applications` 后再授权。放在 `target/dist` 里跑、之后又换位置，
   会出现「系统设置里明明勾了、还是没权限」的假象。
 - 未做：DMG、正式签名与公证、自动更新。分发给别人需要他们自行处理「未验证开发者」。
+
+---
+
+## 7.1 拖入文件夹 → 添加工作区
+
+把 Finder 里的**文件夹**拖进 DSH X 窗口松手，等价于点「添加工作区」：壳拦下这次拖拽，
+在页面里调 `__dshxShell.addWorkspace(path)`，由页面侧插件执行
+`workspaces.create({ path })` + `uiWorkspace.openWorkspace(workspaceId)`（和界面上的
+「添加工作区」完全同一条路，所以侧栏会立刻出现这个工作区并打开它的会话）。
+
+实现分三步，缺一不可：
+
+| 半边 | 位置 | 干什么 |
+|---|---|---|
+| 拿到路径 | `src/platform/drop.rs` | 给 WebKit 自己的拖拽目的地（`NSDraggingDestination`）换实现：`method_setImplementation` 只包 `draggingEntered:` 和 `draggingUpdated:` 两个方法，记下 `NSDraggingInfo` 里的 `file://` 文件夹路径后**立刻调原实现并原样返回**。不改类、不改返回值，拖文件/拖文本的页面行为不受影响。 |
+| 页内桥 | `plugins/dshx-workspace-drop/` | 客户端半把 `addWorkspace` 挂到 `globalThis.__dshxShell`，宿主半是空实现。壳启动时写一份只含 `insert:` 的覆盖层文件，用 `dsh --profile web --patch <yml>` 把它插进本次插件树，**不碰用户的 profile、不改 bundles**。 |
+| 页内接管 | 同上的 `client.js` | 捕获阶段只听 `drop`：`dataTransfer.items` 里有目录才接管（`preventDefault` + `stopImmediatePropagation`），然后**补发一个 `dragend`** 把页面拖拽浮层的计数清零。不接管时页面原有上传/粘贴逻辑一字不改。 |
+
+边界与已知情况：
+
+- 拖进来的是**文件**不是文件夹 → 不接管（照旧由页面处理）。
+- **为什么只包两个方法**：整类 isa-swizzle 过一次，页面拖拽和 `Ctrl+V` 贴图都会坏，已退回。
+  单方法包装 + 原样转发，实测页面所有原生拖拽/粘贴行为不变。
+- **为什么要包 `draggingUpdated:`**：`draggingEntered:` 只在进入窗口时打一次，路径有效期
+  5 秒；用户「拖着停一会儿再松手」会过期。`draggingUpdated:` 在拖拽期间一直打，每次刷新
+  时间戳，停多久都不会丢。
+- **怎么找目标视图**：遍历视图树，问每个视图 `registeredDraggedTypes` 里有没有文件。
+  匹配必须用**包含**而不是等值——这台机器上 WKWebView 报的是老名字
+  `NSFilenamesPboardType`（不是 `public.file-url`），等值比会一个都认不出来，
+  表现就是「拖了不建工作区」。改名/换系统时先看日志里
+  `拖拽目的地: <类名> 注册类型=…` 这一行。
+- **为什么要退避重试**：页面刚加载时那个视图还没注册拖拽类型（`registeredDraggedTypes`
+  是空的），所以第一次扫描多半落空。页面加载完成后按 2/4/8/12/20 秒退避重扫，装上即止；
+  本质是「等 WebKit 自己把类型注册好」，不替它注册、不改页面行为。
+- 装不上（WebKit 私有实现变动）时 `intercept_drag_destination` 返回 false，日志里是
+  `拖拽目的地: 没找到注册文件拖拽的视图`，拖拽回到原生行为，不会崩。
+- **重复拖同一个目录**：`workspaces.create({ path })` 按 canonical 路径幂等，返回已有工作区，
+  随后照常 `openWorkspace` 切过去，不会报错。
+- **浮层卡住的老坑**：我们吞掉了 `drop`，页面 `installDocumentDropEvents` 的 `dragDepth`
+  永远回不到 0，浮层会一直挂着。所以接管后必须补发 `window` 上的 `dragend`（它的 `reset()`
+  不看事件内容），这一条不能省。
+- `DSH_X_DROP_TEST=<绝对路径>` 是自检钩子：页面起来 3s 后当作一次「拖入」处理，用来验证
+  「拖进来之后」那半段（不模拟原生拖拽本身）。
 
 ---
 
@@ -266,6 +313,7 @@ open "target/dist/DSH X.app"
 | 菜单事件单消费者 | `muda::MenuEvent` 是全局通道，多个消费者会互相抢事件（表现为托盘菜单点不动） |
 | 内置插件不用 `--patch` | patch 里写 `name: ./dsh-deepseek-chat` 会被解析成 `file:///…` 目录 URL，ESM 不支持目录导入；而且会丢掉 bundle 语义（`dsh.bundle.patch` / `dsh.client`）。改为直接装进 profile 的 `node_modules` 并登记 `package.json` |
 | 休眠/唤醒只做两态 | 用户明确不需要「关了壳还让服务器活着」；定时停 dsh 是多余状态机，已删 |
+| 拖文件夹走「加工作区」，不接 `__DSH_HOST_PATHS__` | Web 端本来就有桌面版钩子（`globalThis.__DSH_HOST_PATHS__.pathFor(file)`），接上后拖文件夹会变成输入框里的**文件夹引用条**，不是「添加工作区」。两条语义互斥，按需求选前者；接钩子这件事留给「拖文件变成 @ 引用」的单独需求 |
 
 ### 教训：`--patch` 里带 `config:` 会**整份替换**插件配置
 
@@ -326,6 +374,8 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 | `DSH_X_PREVIEW_DUMP` | — | 打印最新活跃会话解析结果后退出（不开窗） |
 | `DSH_X_CUA_HELPER` | 空 | 指定 helper `.app` 路径（跳过自动查找） |
 | `DSH_X_EMBED_DIR` | 包内 | 内置插件源目录（调试打包用） |
+| `DSH_X_DROP_PLUGIN_DIR` | 自动 | 拖拽插件目录（覆盖 `Resources/embed` 与源码树两处查找） |
+| `DSH_X_DROP_TEST` | 空 | 自检：填一个文件夹绝对路径，页面起来 3s 后当作一次「拖入文件夹」处理 |
 | `DSH_X_EMBED_TEST` / `DSH_X_RESOLVE_TEST` | — | 自检：装插件 / 解析 dsh 路径，打印后退出 |
 | `DSH_X_TRACE_GUEST` / `DSH_X_GUEST_SMOKE` / `DSH_X_AUTO_PROBE` | 关 | 官网子 WebView 排障 |
 | `DSH_X_AUTOHIDE_SECS` / `DSH_X_AUTOSHOW_SECS` | 空 | 压测用：自动隐藏/唤醒 |

@@ -1,0 +1,16 @@
+{
+  "name": "dshx-workspace-drop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH X 壳的页内桥：拖入文件夹 → 添加工作区（客户端半暴露 __dshxShell.addWorkspace）",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  }
+}
