@@ -417,6 +417,14 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
                 let _ = p_ipc.send_event(UserEvent::Cua(cmd));
                 return;
             }
+            // CUA 预览：页内插件把会话事件原样送上来（一行一个 JSON，与日志行同形）。
+            // 解析失败或不是动作就静静丢掉——页面版本可能比壳新/旧。
+            if let Some(rest) = body.trim_start().strip_prefix("dshx:cua:") {
+                if let Some(ev) = crate::cua::feed::parse_event(rest) {
+                    let _ = p_ipc.send_event(UserEvent::CuaPreview(ev));
+                }
+                return;
+            }
             // 页面 drop 里问「这次拖的是哪个文件夹」：路径由原生拦截记下，
             // 这里只排一个事件回主循环，顺手把它取出来交给工作区。
             if body.contains("dshx:dropfolder") {

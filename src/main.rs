@@ -73,7 +73,7 @@ pub enum UserEvent {
     Show,
     /// 退出
     Quit,
-    /// CUA 动作（后台解析会话日志得来的，用于左上角预览浮窗）
+    /// CUA 动作（页内插件 `cua-preview` 从会话事件流送来，用于左上角预览浮窗）
     CuaPreview(cua::feed::CuaEvent),
     /// 「复制远程访问链接」失败后 3 秒恢复菜单项
     CopyUrlRestore,
@@ -216,6 +216,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(target) = crate::support::env::opt("DSH_X_EMBED_TEST") {
         embed::run_self_test(&target);
     }
+    // 自检入口：只验页内桥覆盖层（找到哪些插件、`--patch` 正文长什么样），不开窗口
+    if crate::support::env::flag("DSH_X_BRIDGE_TEST") {
+        let dirs = crate::host::bridge::plugin_dirs();
+        if dirs.is_empty() {
+            eprintln!("[bridge-test] 一个页内插件都没找到");
+            std::process::exit(1);
+        }
+        for dir in &dirs {
+            eprintln!("[bridge-test] {}", dir.display());
+        }
+        println!("{}", crate::host::bridge::patch_text());
+        std::process::exit(0);
+    }
     // 自检入口：只验 dsh 可执行文件的解析（模拟 Finder 的窄 PATH）
     if crate::support::env::flag("DSH_X_RESOLVE_TEST") {
         eprintln!("[resolve-test] PATH = {:?}", std::env::var("PATH").unwrap_or_default());
@@ -229,18 +242,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-    }
-
-    // 自检入口：把会话日志里的 CUA 动作解析出来打一遍（不开窗口）
-    if crate::support::env::flag("DSH_X_PREVIEW_DUMP") {
-        match cua::feed::newest_session_file() {
-            Some(p) => {
-                eprintln!("[preview-dump] {}", p.display());
-                cua::feed::dump(&p, 20);
-            }
-            None => eprintln!("[preview-dump] 没有活跃会话"),
-        }
-        std::process::exit(0);
     }
 
     // 自检入口：只验端口认领「只认 dsh.pid/dsh.port 记录」（会起 nc 监听，
@@ -356,42 +357,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // 自检：把会话日志里最后一条带图的动作回放进浮窗（不依赖真实 cua 调用）
+    // 自检：不依赖真实 cua 调用，直接造一条动作喂给浮窗。
+    //   DSH_X_PREVIEW_DEMO=1        锁自己的 pid 走实时抓帧（自查解码+绘制）
+    //   DSH_X_PREVIEW_DEMO=/a.png   显示那张图（自查图片路径+裁切）
     #[cfg(target_os = "macos")]
     if preview.is_some() && crate::support::env::flag("DSH_X_PREVIEW_DEMO") {
         let p = proxy.clone();
+        let image = std::env::var("DSH_X_PREVIEW_DEMO")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| v.starts_with('/'))
+            .map(std::path::PathBuf::from);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(2));
-            let Some(path) = cua::feed::newest_session_file() else {
-                return;
+            let ev = cua::feed::CuaEvent {
+                method: "screenshot".into(),
+                title: "演示：预览浮窗".into(),
+                app: Some("DSH X".into()),
+                pid: Some(std::process::id() as i32),
+                bundle: None,
+                image,
+                image_size: None,
+                at: 0,
             };
-            let evs = cua::feed::replay_last(&path, 400);
-            let pick = evs
-                .iter()
-                .rev()
-                .find(|e| e.image.is_some())
-                .cloned()
-                .or_else(|| evs.last().cloned());
-            if let Some(ev) = pick {
-                eprintln!("[DSH X] demo 回放: {}", ev.title);
-                let _ = p.send_event(UserEvent::CuaPreview(ev));
-            }
-        });
-    }
-
-    #[cfg(target_os = "macos")]
-    if preview.is_some() {
-        let p = proxy.clone();
-        std::thread::spawn(move || {
-            let mut feed = cua::feed::Feed::new();
-            loop {
-                std::thread::sleep(Duration::from_millis(300));
-                for ev in feed.poll() {
-                    if p.send_event(UserEvent::CuaPreview(ev)).is_err() {
-                        return;
-                    }
-                }
-            }
+            eprintln!("[DSH X] demo: {}", ev.title);
+            let _ = p.send_event(UserEvent::CuaPreview(ev));
         });
     }
 

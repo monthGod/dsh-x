@@ -1,0 +1,16 @@
+{
+  "name": "cua-preview",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH X 壳的页内桥：订阅会话事件流，把 cua 动作（含截图附件）实时送进壳的预览浮窗",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  }
+}

@@ -35,7 +35,7 @@ src/
     embed.rs             内置插件：profile 里没装时才从 App 包里装
   cua/                   CUA 周边（不碰 AppKit 视图）
     helper.rs            helper .app 路径解析 + 状态查询；清理早期 pin 副本
-    feed.rs              会话日志流：zstd 帧 → CUA 动作/截图事件
+    feed.rs              页面插件送来的会话事件 → CUA 动作/截图一帧（含摘要文案）
   preview/               预览浮窗（NSView，不是第二个 WebView）
     mod.rs               浮窗视图、hover/淡出、位置记忆、抓帧节流
   platform/              macOS 原生能力：wry/tao 没暴露、必须自己补的部分
@@ -54,7 +54,10 @@ src/
     js.rs                JS 字符串字面量转义
 assets/                  注入用的 JS/CSS、图标源文件
 scripts/                 打包与验收脚本（make-app.sh 是唯一的出包入口）
-plugins/                 随包分发的 dsh 插件（dsh-deepseek-chat）
+plugins/                 随包分发的 dsh 页内插件（壳经 --patch 插入 web profile）
+  dshx-workspace-drop/   拖入文件夹 → 添加工作区
+  dshx-notify/           会话状态 → 未读角标 / 「需要你」提醒
+  cua-preview/           会话事件流里的 cua 动作 → 预览浮窗
 docs/                    方案与结构文档
 ```
 
@@ -67,7 +70,7 @@ docs/                    方案与结构文档
 | 改 dsh 启动参数 / 换端口策略 | `host/config.rs` + `host/supervisor.rs` + `host/spawn.rs` |
 | 新增错误码与文案 | `support/errors.rs` |
 | 新增注入到网页的脚本 | `assets/*.js`，在 `app/shell.rs` 的 builder 上挂（脚本内容在 `app/chrome.rs`） |
-| 新增 CUA 数据来源 | `cua/feed.rs`（会话日志）或 `cua/helper.rs`（路径） |
+| 新增 CUA 数据来源 | `cua/feed.rs`（解析一帧；来源是 `plugins/cua-preview`）或 `cua/helper.rs`（路径） |
 | 改预览浮窗 | `preview/mod.rs` |
 | 新增数据目录/日志路径 | `support/paths.rs`（别处不许硬编码） |
 | 读环境变量 | `support/env.rs`（别直接 `env::var`） |

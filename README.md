@@ -25,7 +25,7 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
 | 重建 WebView 来省内存 | 每次重建泄漏一整个 WebContent 进程（唤醒后 2 个并存、旧的 256MB 不回收）。 |
 | 用 Swift / SwiftUI | 目标不是「原生体验」，是「最少常驻内存 + 最少依赖」。objc2 直接调 AppKit/WebKit，不需要 Swift 运行时和 Xcode 工程。 |
 | 定时停 dsh 服务器 | 只有两态：App 活着 → dsh 活着；App 退出 → dsh 跟着走。不需要远程时直接退出 App。 |
-| 运行时依赖第三方 | 运行时只用 macOS 系统框架；Cargo 依赖只有 wry/tao/muda/objc2/serde_json/ruzstd 这些必需件，无 tokio、无 async 运行时、无 HTTP 库。 |
+| 运行时依赖第三方 | 运行时只用 macOS 系统框架；Cargo 依赖只有 wry/tao/muda/objc2/serde_json 这些必需件，无 tokio、无 async 运行时、无 HTTP 库。 |
 
 ---
 
@@ -70,7 +70,7 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
 | `src/main.rs` | 装配、事件循环、菜单事件**唯一**消费点、单实例、退出清理、所有计时器 | 不放业务逻辑、不直接读会话日志 |
 | `src/app/` | 窗口语义：三态（加载/就绪/错误）、导航策略、休眠/唤醒、重试、chrome、菜单、托盘 | 不管 dsh 生命周期（拉起/回收/探测）、不判断 dsh 路径 |
 | `src/host/` | dsh 进程的一切：配置、端口、路径、认证、拉起、巡检、内置插件 | 不碰 AppKit 视图 |
-| `src/cua/` | CUA 周边：helper 路径解析、会话日志流（`feed`） | 不碰 AppKit 视图 |
+| `src/cua/` | CUA 周边：helper 路径解析、会话事件 → 浮窗一帧（`feed`） | 不碰 AppKit 视图 |
 | `src/preview/` | 预览浮窗（`NSView`）与实时抓帧 | 不管 dsh 生命周期 |
 | `src/platform/` | macOS 原语：NSStatusItem、Inspector、原生文件面板、官网子 WebView、窗口拖动 | 不知道「App 处于什么状态」 |
 | `src/support/` | 错误码与文案、内存度量、路径、环境变量、原子写、JS 转义 | 不依赖上面任何一层 |
@@ -91,10 +91,10 @@ WKWebView**（经 wry / tao / objc2），不是 Electron，也不带 Chromium。
 | 主线程（tao runloop） | `main` | 建窗口/WebView、所有 AppKit 调用、菜单事件、浮窗 tick、睡眠/唤醒 | 进程 |
 | supervisor | `host/supervisor.rs:75`（每次尝试一个） | 探测端口 → spawn dsh → 等 token → 导航；`IN_FLIGHT` 防并发双拉 | 到导航或失败 |
 | health | `host/supervisor.rs:284` | 每 `DSH_X_HEALTH_SECS`（默认 15s）探一次 base，连续 3 次失败报 `unreachable` | 到首次报错 |
-| cua/feed poll | `main.rs:316` 预览段 | 每 300ms 增量读会话日志（zstd 帧），产出 CUA 动作/截图事件 | 进程 |
+| cua 事件桥（页面侧） | `plugins/cua-preview/client.js` | 订阅「正在跑」的会话事件流，把 cua 动作（含截图附件引用）经 IPC 送进壳；壳不再读会话日志 | 页面存活期间 |
 | dsh stdout/stderr | `host/supervisor.rs` | 解析 `dsh web: <url>` 抓 token；其余转发日志 | 到 dsh 退出 |
 | 休眠收尾 | `app/shell.rs:114-132`（`hibernate_page`） | 卸页 → 2s 后杀页面进程 | 一次性 |
-| 浮窗 demo 回放 | `main.rs`（`DSH_X_PREVIEW_DEMO`） | 2s 后回放最后一条带图动作 | 一次性 |
+| 浮窗 demo | `main.rs`（`DSH_X_PREVIEW_DEMO`） | 2s 后合成一条演示动作（默认自拍，给路径就显示那张图） | 一次性 |
 
 **事件来源**只有四类，都在 `main.rs` 的 `Event::UserEvent` 里收敛：
 
@@ -156,19 +156,19 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 | `~/Library/Logs/DSH X/DSH X.log`（+ `.1`） | 壳（`main.rs:128`） | 全部 stdout/stderr（含 dsh 输出），2MB 轮转，只留一份 | 可删；`DSH_X_LOG=0` 关掉落盘 |
 | `~/.dsh/`（`DSH_HOME` 可覆盖） | dsh 自己 | `profiles/web/`（`node_modules`、`cordis.patch.yml`）、`sessions/`、`attachments/` | 是用户主目录，随便改；壳只读其中三处（见下） |
 | `~/.dsh/profiles/web/cordis.patch.yml` | **用户 / dsh UI** | 插件配置（含 `ui-cua` 的 helper 路径） | 可以手改；壳**不写**它 |
-| `~/.dsh/sessions/<slug>/<session>/session.v4.jsonl.zstd` | dsh | 会话事件流（含 CUA 动作与截图 attachment 引用） | 只读；壳的浮窗靠它取「正在操作什么」 |
+| `~/.dsh/sessions/<slug>/<session>/session.v4.jsonl.zstd` | dsh | 会话事件流（含 CUA 动作与截图 attachment 引用） | 只读；**壳不读它**（浮窗改由页面插件从事件流直接送，见 §6） |
 | `~/.dsh/attachments/v1/objects/…` | dsh | 截图对象（按 sha256 分桶） | 只读；删了浮窗就没图 |
 
-壳对 `~/.dsh` 的读只有两处：`cua/feed.rs`（找最新活跃会话、读 attachment）、
-`cua/helper.rs`（只在 `profiles/*/cordis.patch.yml` 里找 helper 路径，用来指路）。
+壳对 `~/.dsh` 的读只有两处：`cua/feed.rs`（只读 attachment 对象字节——事件本身由页面
+插件送来）、`cua/helper.rs`（只在 `profiles/*/cordis.patch.yml` 里找 helper 路径，用来指路）。
 写只有一处：`host/embed.rs`（内置插件装进 `profiles/web/node_modules` 并登记 `package.json`）。
 
 ---
 
 ## 5. 启动链路
 
-1. **自检入口**（`main.rs`，先于一切）：`DSH_X_EMBED_TEST` / `DSH_X_RESOLVE_TEST` /
-   `DSH_X_PREVIEW_DUMP` 命中就只打印结果后退出，不开窗口。用来在无 GUI 环境验证逻辑。
+1. **自检入口**（`main.rs`，先于一切）：`DSH_X_EMBED_TEST` / `DSH_X_RESOLVE_TEST`
+   命中就只打印结果后退出，不开窗口。用来在无 GUI 环境验证逻辑。
 2. **日志接管**：`init_logging()` 打开 `~/Library/Logs/DSH X/DSH X.log`，2MB 轮转，然后
    `dup2` 到 stdout/stderr —— 之后所有 `eprintln!`（包括 dsh 子进程的转发）都落盘。
 3. **读配置**：`Config::from_env()` → 端口、host、bin、休眠秒数、健康间隔、各种开关（§9）。
@@ -212,9 +212,17 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 agent 操作桌面时，壳里浮出一个小窗显示「正在操作的那个应用」。它是主窗口内容视图里的
 一块 `NSView`（`src/preview/mod.rs`），**不是第二个 WebView**，也没有第二个 WebContent 进程。
 
-数据来源是 dsh 的会话日志（`~/.dsh/sessions/**` 里最新的活跃会话，zstd 帧增量解码）与
-attachment（`~/.dsh/attachments/**`），**不碰屏幕录制权限**；只有实时模式
-（`DSH_X_PREVIEW_LIVE`，默认开）才用 `CGWindowListCreateImage` 抓目标 pid 的一帧。
+数据来源是**页面里的会话事件流**：内置插件 `plugins/cua-preview` 订阅「正在跑」的会话
+（`uiSession.sessionStatus` 里 `running`），把 `tool/ptc-dispatch` 里 `name === "cua"` 的
+那几条（以及老式 `cua_*` 工具调用）原样经 `window.ipc.postMessage('dshx:cua:<json>')` 送进壳。
+壳侧 `src/cua/feed.rs` 只做三件事：解析、把 `appHandle` 学成 pid/bundle、生成一行摘要；
+截图字节仍按 attachment 引用去 `~/.dsh/attachments/**` 读，**不碰屏幕录制权限**。
+只有实时模式（`DSH_X_PREVIEW_LIVE`，默认开）才用 `CGWindowListCreateImage` 抓目标 pid 的一帧。
+
+为什么不再 tail 日志：日志是分帧 zstd，要自己找活跃会话、维护偏移、遇到格式变化就哑；
+而页面本来就从宿主收着完整事件（含截图 attachment 引用），一条 IPC 就够，壳还能省掉
+`ruzstd` 依赖。「只有跑完才有图」这一点没变——截图是 cua 调用的**返回值**，事件流里最早也在
+settle 时出现。
 
 | 项 | 值 |
 |---|---|
@@ -230,8 +238,9 @@ attachment（`~/.dsh/attachments/**`），**不碰屏幕录制权限**；只有�
 | 内存 | 每帧开一个 `autoreleasepool`：不手动收的话 CGImage/NSGraphicsContext 会一路攒到 170MB+ |
 
 排障：`DSH_X_DEBUG=1` 打印浮窗窗口号与位置；`screencapture -l <窗口号>` 只截这一块。
-不接真实 CUA 也能看效果：`DSH_X_PREVIEW_DEMO=1`（回放最后一条带图动作）或
-`DSH_X_PREVIEW_PID=<pid>`（直接抓某个应用）。
+不接真实 CUA 也能看效果：`DSH_X_PREVIEW_DEMO=1`（合成一条动作，锁定壳自己的 pid
+走实时抓帧）或 `DSH_X_PREVIEW_DEMO=/path/to.png`（显示那张图）；`DSH_X_PREVIEW_PID=<pid>`
+则直接抓某个应用。
 
 ---
 
@@ -476,8 +485,7 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 | `DSH_X_PREVIEW` | 开 | `0` 关掉预览浮窗 |
 | `DSH_X_PREVIEW_LIVE` | 开 | `0`/`off`/`false` 关掉实时抓帧，只留截图事件流 |
 | `DSH_X_PREVIEW_PID` | 空 | 直接抓指定 pid 的画面 |
-| `DSH_X_PREVIEW_DEMO` | 关 | 回放会话日志里最后一条带图动作 |
-| `DSH_X_PREVIEW_DUMP` | — | 打印最新活跃会话解析结果后退出（不开窗） |
+| `DSH_X_PREVIEW_DEMO` | 关 | 合成一条演示动作：`1` 自拍（锁壳 pid 实时抓帧），给绝对路径则显示该图 |
 | `DSH_X_CUA_HELPER` | 空 | 指定 helper `.app` 路径（跳过自动查找） |
 | `DSH_X_EMBED_DIR` | 包内 | 内置插件源目录（调试打包用） |
 | `DSH_X_DROP_PLUGIN_DIR` | 自动 | 拖拽插件目录（覆盖 `Resources/embed` 与源码树两处查找） |
@@ -486,7 +494,7 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 | `DSH_X_NOTIFY_NOASK` | 关 | 自测用：只查通知授权状态，不弹系统授权框 |
 | `DSH_X_NOTIFY_TEST_KEEP` | 关 | 配合 `DSH_X_NOTIFY_TEST`：只摆横幅，不合成「点横幅」 |
 | `DSH_X_NOTIFY_SELFTEST` | 关 | 自测：用真 delegate 走一遍两个系统回调入口（验 completion 调用） |
-| `DSH_X_EMBED_TEST` / `DSH_X_RESOLVE_TEST` | — | 自检：装插件 / 解析 dsh 路径，打印后退出 |
+| `DSH_X_EMBED_TEST` / `DSH_X_RESOLVE_TEST` / `DSH_X_BRIDGE_TEST` | — | 自检：装插件 / 解析 dsh 路径 / 页内桥覆盖层，打印后退出 |
 | `DSH_X_TRACE_GUEST` / `DSH_X_GUEST_SMOKE` / `DSH_X_AUTO_PROBE` | 关 | 官网子 WebView 排障 |
 | `DSH_X_AUTOHIDE_SECS` / `DSH_X_AUTOSHOW_SECS` | 空 | 压测用：自动隐藏/唤醒 |
 | `DSH_HOME` | `~/.dsh` | dsh 的 home（壳读会话与 attachments 也走它） |
@@ -503,6 +511,7 @@ DSH_X_STATIC=1 ./target/release/dshx           # 只调 UI，不起 dsh
 DSH_X_PREVIEW_PID=$(pgrep -x Safari) ./target/release/dshx
 DSH_X_RESOLVE_TEST=1 ./target/release/dshx     # dsh 找没找到
 DSH_X_EMBED_TEST=1 ./target/release/dshx       # 内置插件装没装上
+DSH_X_BRIDGE_TEST=1 ./target/release/dshx      # 页内桥：找到哪些插件、--patch 长什么样
 ./scripts/memory.sh 10 5                        # 采样内存曲线（10 次，每 5s）
 ```
 
@@ -522,8 +531,9 @@ DSH_X_EMBED_TEST=1 ./target/release/dshx       # 内置插件装没装上
 5. **内存没降** → 确认隐藏超过 `DSH_X_HIBERNATE_SECS`；日志应有
    `hibernate: 卸载页面 -> about:blank` 与杀页面进程的记录；用 `DSH_X_METRICS=1` 对照
    `page=` 是否归零。
-6. **浮窗不出现 / 不刷新** → `DSH_X_DEBUG=1` 看窗口号与抓帧日志；`DSH_X_PREVIEW_DEMO=1`
-   验证渲染链路；`DSH_X_PREVIEW_DUMP=1` 验证会话日志解析。
+6. **浮窗不出现 / 不刷新** → 先看 `DSH_X_DEBUG=1` 的窗口号与抓帧日志，再用
+   `DSH_X_PREVIEW_DEMO=1` 验证渲染链路；仍无动作时看页面日志里有没有
+   `[cua-preview]` 前缀（插件没装上 / 页面与宿主版本不匹配时它会自己报）。
 7. **CUA 没权限** → 系统设置里勾的是「屏幕录制」+「辅助功能」两项，且必须勾 **dsh 自带**的
    那份 helper（`native/bin/darwin-<arch>/<hash>/DSH Computer Use.app`）；换过构建或路径要
    重新授权。清扫旧授权用面板里的「重置」。

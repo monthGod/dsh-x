@@ -1,27 +1,17 @@
-//! 从 dsh 会话日志里旁路读出 CUA 动作，喂给浮窗。
+//! 会话事件 → 浮窗要的一帧 CUA 动作。
 //!
-//! 为什么读日志而不是问 helper：helper 的活动队列是 per-owner 的
-//! （`RecentActivity.take(owner:)` 按连接隔离），第二个客户端看不见
-//! dsh 客户端刚做的事。会话日志是唯一「谁都能读、且不需要新授权」的事实源。
+//! 数据源不再是会话日志，而是页内插件 `cua-preview`（`plugins/cua-preview/client.js`）：
+//! 页面本来就从 Host 收着完整的 ToolCall / PtcDispatch 事件流（含截图附件引用），
+//! 它把 cua 相关的那几条原样 `JSON.stringify` 后经 `window.ipc.postMessage` 送进壳。
 //!
-//! 日志是**分帧追加**的 zstd（每个写入批次一帧，帧头 `28 B5 2F FD`），所以
-//! 可以记住偏移、只解新增的帧，不必每次读 10–100MB 的全文件。
+//! 好处是对照旧方案（tail `session.v4.jsonl.zstd` + 分帧 zstd 解压）：
+//! 不用扫 10–100MB 的日志、不用 `ruzstd`、不受日志格式/分帧策略漂移影响，
+//! 也不再有「新会话要重新定位文件」的状态机。送来的行与日志行同形
+//! （`{type, seq, time, data}`），所以下游摘要/取图逻辑原样复用。
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
-
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-
-const MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
-/// 单次最多读这么多新字节（防止长时间没看日志后一次性解太多）
-const MAX_CHUNK: u64 = 4 * 1024 * 1024;
-/// 只认最近 15 分钟还在写的会话
-const FRESH: Duration = Duration::from_secs(15 * 60);
-/// 未完成行最多攒这么多（异常日志不该把内存撑爆）
-const CARRY_LIMIT: usize = 1 << 20;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// 一条可展示的 CUA 动作。
 #[derive(Clone, Debug)]
@@ -30,7 +20,7 @@ pub struct CuaEvent {
     pub method: String,
     /// 一行摘要，例如 `点击 (600, 400)`
     pub title: String,
-    /// 目标应用名（日志里学到过就有）
+    /// 目标应用名（事件里学到过就有）
     pub app: Option<String>,
     /// 目标进程 pid（从 `getApp`/`listApps` 结果里的 pid 学到；
     /// `appHandle` 本身是不透明句柄，后缀不是 pid）
@@ -46,7 +36,7 @@ pub struct CuaEvent {
     pub at: u64,
 }
 
-/// 从会话日志里学到的 appHandle 索引。
+/// 从事件里学到的 appHandle 索引。
 ///
 /// CUA 的 `appHandle` 是不透明句柄（形如 `<uuid>:app:<n>`，`n` 只是该
 /// helper 内部的序号，不是进程 pid）。真正的 pid 只在 `getApp`/`listApps`/
@@ -167,205 +157,21 @@ impl AppIndex {
     }
 }
 
-/// 增量 tail 一个会话日志。
-pub struct Feed {
-    file: Option<PathBuf>,
-    offset: u64,
-    carry: Vec<u8>,
-    next_scan: Option<Instant>,
-    /// appHandle → 应用名/pid，从日志里的 getApp/listApps 结果学。
-    apps: AppIndex,
-    /// 没有新数据时连续空转次数，用于退避
-    idle: u32,
+/// 进程内共享的 appHandle 索引：pid 是跨事件、跨会话学到的。
+fn index() -> MutexGuard<'static, AppIndex> {
+    static INDEX: OnceLock<Mutex<AppIndex>> = OnceLock::new();
+    let mutex = INDEX.get_or_init(|| Mutex::new(AppIndex::default()));
+    // 解析线程不该因为别处 panic 过一次就永久停摆
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl Feed {
-    pub fn new() -> Self {
-        Self {
-            file: None,
-            offset: 0,
-            carry: Vec::new(),
-            next_scan: None,
-            apps: AppIndex::default(),
-            idle: 0,
-        }
-    }
-
-    /// 读一次，返回自上次以来新出现的 CUA 动作（按时间顺序）。
-    pub fn poll(&mut self) -> Vec<CuaEvent> {
-        if self.file.is_none() || self.next_scan.is_some_and(|t| Instant::now() >= t) {
-            self.locate();
-        }
-        let Some(path) = self.file.clone() else {
-            self.idle = self.idle.saturating_add(1);
-            return Vec::new();
-        };
-
-        let Some(len) = std::fs::metadata(&path).map(|m| m.len()).ok() else {
-            // 会话被删/归档：下一轮重新定位
-            self.file = None;
-            return Vec::new();
-        };
-        if len < self.offset {
-            // 文件被重写/轮转：重新对齐到末尾
-            self.offset = len;
-            self.carry.clear();
-            return Vec::new();
-        }
-        if len == self.offset {
-            self.idle = self.idle.saturating_add(1);
-            return Vec::new();
-        }
-
-        let want = (len - self.offset).min(MAX_CHUNK);
-        let mut buf = vec![0u8; want as usize];
-        let read = match File::open(&path).and_then(|mut f| {
-            f.seek(SeekFrom::Start(self.offset))?;
-            f.read_exact(&mut buf)
-        }) {
-            Ok(()) => want as usize,
-            Err(_) => {
-                // 读失败（权限/被替换）就当没新数据，下一轮重试
-                self.idle = self.idle.saturating_add(1);
-                return Vec::new();
-            }
-        };
-        buf.truncate(read);
-
-        let (text, consumed) = decode_frames(&buf, &self.carry);
-        self.offset += consumed as u64;
-        self.idle = 0;
-        if consumed == 0 {
-            // 只有半帧：下一轮再解
-            return Vec::new();
-        }
-
-        // 半行留给下一轮
-        let mut bytes = text;
-        let cut = bytes.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
-        self.carry.extend_from_slice(&bytes[cut..]);
-        if self.carry.len() > CARRY_LIMIT {
-            let keep = self.carry.len() - CARRY_LIMIT;
-            self.carry.drain(..keep);
-        }
-        bytes.truncate(cut);
-
-        let mut out = Vec::new();
-        for line in bytes.split(|b| *b == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(ev) = parse_line(line, &mut self.apps) {
-                out.push(ev);
-            }
-        }
-        out
-    }
-
-    /// 找一个最近还在写的会话日志。
-    fn locate(&mut self) {
-        self.next_scan = Some(Instant::now() + Duration::from_secs(3));
-        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-            return;
-        };
-        let root = home.join(".dsh/sessions");
-        let Ok(slugs) = std::fs::read_dir(&root) else {
-            return;
-        };
-        let now = SystemTime::now();
-        let mut best: Option<(SystemTime, PathBuf, u64)> = None;
-        for slug in slugs.flatten() {
-            let Ok(sessions) = std::fs::read_dir(slug.path()) else {
-                continue;
-            };
-            for s in sessions.flatten() {
-                let p = s.path().join("session.v4.jsonl.zstd");
-                let Ok(meta) = std::fs::metadata(&p) else {
-                    continue;
-                };
-                let Ok(mtime) = meta.modified() else {
-                    continue;
-                };
-                if now.duration_since(mtime).unwrap_or(Duration::ZERO) > FRESH {
-                    continue;
-                }
-                if best.as_ref().is_none_or(|(t, _, _)| mtime > *t) {
-                    best = Some((mtime, p, meta.len()));
-                }
-            }
-        }
-        let Some((_, path, len)) = best else {
-            self.file = None;
-            return;
-        };
-        if self.file.as_deref() != Some(path.as_path()) {
-            // 换会话：从末尾开始，只关心「接下来」发生了什么
-            self.file = Some(path);
-            self.offset = len;
-            self.carry.clear();
-            self.apps = AppIndex::default();
-        }
-    }
+/// 解析插件送来的一行事件 JSON；不是 cua 动作就返回 `None`。
+pub fn parse_event(line: &str) -> Option<CuaEvent> {
+    let mut apps = index();
+    parse_with(line.as_bytes(), &mut apps)
 }
 
-/// 把一段「可能含多帧」的字节解成文本，返回 (文本, 消耗字节数)。
-///
-/// 最后一帧可能只写了一半（dsh 正在追加），这种情况不消耗它，留给下一轮。
-fn decode_frames(buf: &[u8], carry: &[u8]) -> (Vec<u8>, usize) {
-    let mut out = Vec::with_capacity(buf.len() * 4);
-    out.extend_from_slice(carry);
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        if buf[pos..].len() < 4 || buf[pos..pos + 4] != MAGIC {
-            // 不是帧头：向后找一个帧头重新对齐（丢弃中间垃圾）
-            match find_magic(buf, pos + 1) {
-                Some(next) => {
-                    pos = next;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        match decode_one(&buf[pos..]) {
-            Ok((decoded, used)) if used > 0 => {
-                out.extend_from_slice(&decoded);
-                pos += used;
-            }
-            // 半帧或坏帧：停在这里，下一轮从同一位置重试
-            _ => break,
-        }
-    }
-    (out, pos)
-}
-
-fn find_magic(buf: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    while i + 4 <= buf.len() {
-        if buf[i..i + 4] == MAGIC {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn decode_one(src: &[u8]) -> Result<(Vec<u8>, usize), ()> {
-    let mut rest = src;
-    let mut dec = FrameDecoder::new();
-    dec.init(&mut rest).map_err(|_| ())?;
-    loop {
-        let done = dec
-            .decode_blocks(&mut rest, BlockDecodingStrategy::All)
-            .map_err(|_| ())?;
-        if done {
-            break;
-        }
-    }
-    let used = src.len() - rest.len();
-    Ok((dec.collect().unwrap_or_default(), used))
-}
-
-fn parse_line(line: &[u8], apps: &mut AppIndex) -> Option<CuaEvent> {
+fn parse_with(line: &[u8], apps: &mut AppIndex) -> Option<CuaEvent> {
     let v: serde_json::Value = serde_json::from_slice(line).ok()?;
     let kind = v.get("type")?.as_str()?;
     let data = v.get("data")?;
@@ -418,7 +224,7 @@ fn parse_line(line: &[u8], apps: &mut AppIndex) -> Option<CuaEvent> {
 
     // 只对「带结果的那条」取图（dispatch-start 没有 content）
     let (image, image_size) = match kind {
-        "tool/ptc-dispatch" => find_image(data.get("content")),
+        "tool/ptc-dispatch" | "tool/result" => find_image(data.get("content")),
         _ => (None, None),
     };
 
@@ -472,7 +278,9 @@ fn find_image(content: Option<&serde_json::Value>) -> (Option<PathBuf>, Option<(
         let Some(hash) = id.strip_prefix("sha256:") else {
             continue;
         };
-        if hash.len() < 4 {
+        // 只认 64 位十六进制：这段字符串来自页面，拼进路径后会被当文件读，
+        // 别让它走出 attachments 目录（`../` 之类）。
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
         let path = attachment_path(hash);
@@ -629,82 +437,20 @@ fn summarize(method: &str, p: &serde_json::Value) -> String {
     }
 }
 
-/// 会话目录里最新那个日志（供调试打印用）。
-pub fn newest_session_file() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let root = home.join(".dsh/sessions");
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for slug in std::fs::read_dir(root).ok()?.flatten() {
-        for s in std::fs::read_dir(slug.path()).ok()?.flatten() {
-            let p: PathBuf = s.path().join("session.v4.jsonl.zstd");
-            let Ok(meta) = std::fs::metadata(&p) else { continue };
-            let Ok(mtime) = meta.modified() else { continue };
-            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                best = Some((mtime, p));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-/// 调试：把一个日志里最近的 cua 动作全打出来（`DSH_X_PREVIEW_DUMP=1`）。
-/// 自检/回放用：从某个会话日志里取出最后 `limit` 条 cua 事件。
-pub fn replay_last(path: &Path, limit: usize) -> Vec<CuaEvent> {
-    let Ok(data) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let mut out: Vec<CuaEvent> = Vec::new();
-    let mut offset = 0usize;
-    let mut apps = AppIndex::default();
-    while offset < data.len() {
-        let (text, used) = decode_frames(&data[offset..], &[]);
-        if used == 0 {
-            break;
-        }
-        offset += used;
-        for line in text.split(|b| *b == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(ev) = parse_line(line, &mut apps) {
-                out.push(ev);
-                if out.len() > limit {
-                    out.remove(0);
-                }
-            }
-        }
-    }
-    out
-}
-
-pub fn dump(path: &Path, limit: usize) {
-    for ev in replay_last(path, limit) {
-        eprintln!(
-            "[cua-feed] {} {} app={:?} pid={:?} bundle={:?} img={:?}",
-            ev.at,
-            ev.title,
-            ev.app,
-            ev.pid,
-            ev.bundle,
-            ev.image.as_ref().map(|p| p.display().to_string())
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn parse(line: &str) -> Option<CuaEvent> {
         let mut apps = AppIndex::default();
-        parse_line(line.as_bytes(), &mut apps)
+        parse_with(line.as_bytes(), &mut apps)
     }
 
     fn parse_many(lines: &[&str]) -> Vec<CuaEvent> {
         let mut apps = AppIndex::default();
         lines
             .iter()
-            .filter_map(|line| parse_line(line.as_bytes(), &mut apps))
+            .filter_map(|line| parse_with(line.as_bytes(), &mut apps))
             .collect()
     }
 
@@ -736,6 +482,19 @@ mod tests {
     }
 
     #[test]
+    fn bogus_attachment_id_is_not_a_path() {
+        // attachmentId 是页面送来的字符串：别让 `../` 或短串拼出 attachments 以外的路径。
+        for bad in ["sha256:../../etc/passwd", "sha256:abc", "sha256:zz"] {
+            let line = format!(
+                r#"{{"type":"tool/ptc-dispatch","seq":2,"time":1,"data":{{"name":"cua","arguments":{{"method":"screenshot","params":{{}}}},"content":[{{"type":"image","attachment":{{"attachmentId":"{bad}","mediaType":"image/webp","width":10,"height":10}}}}]}}}}"#
+            );
+            let ev = parse(&line).expect("事件本身仍然成立");
+            assert_eq!(ev.title, "截图");
+            assert!(ev.image.is_none(), "坏 attachmentId 不该变成文件路径：{bad}");
+        }
+    }
+
+    #[test]
     fn run_code_wrapper_is_ignored() {
         let line = r#"{"type":"tool/call","seq":3,"time":1,"data":{"name":"cua_run_code","arguments":"{\"code\":\"await cua.getState()\"}"}}"#;
         assert!(parse(line).is_none());
@@ -762,8 +521,20 @@ mod tests {
     }
 
     #[test]
+    fn shared_index_learns_across_calls() {
+        // 壳里是一条一条 parse 的（每次调用都拿同一个全局索引），
+        // 学的 pid 必须留给下一条事件用。
+        let get_app = r#"{"type":"tool/ptc-dispatch","seq":1,"time":1,"data":{"name":"cua","arguments":{"method":"getApp","params":{}},"content":[{"type":"text","text":"{\"appHandle\":\"CALL-1:app:7\",\"name\":\"Terminal\",\"bundleId\":\"com.apple.Terminal\",\"pid\":777}"}]}}"#;
+        let click = r#"{"type":"tool/ptc-dispatch","seq":2,"time":2,"data":{"name":"cua","arguments":{"method":"click","params":{"appHandle":"CALL-1:app:7","x":10,"y":20}}}}"#;
+        assert!(parse_event(get_app).is_none(), "getApp 是只读查询");
+        let ev = parse_event(click).expect("点击应解析出来");
+        assert_eq!(ev.pid, Some(777));
+        assert_eq!(ev.app.as_deref(), Some("Terminal"));
+    }
+
+    #[test]
     fn bundle_survives_a_missed_list_apps() {
-        // 切换到新会话时 Feed 从末尾开始读，可能只看到 getApp、没看到之前的
+        // 页面插件从「会话开始运行」时订阅，可能只看到 getApp、没看到之前的
         // listApps：这时 pid 学不到，但 bundle 必须保留，主线程才能按 bundle
         // 找当前进程，否则浮窗只会停在上一张截图。
         let get_app = r#"{"type":"tool/ptc-dispatch","seq":1,"time":1,"data":{"name":"cua","arguments":{"method":"getApp","params":{}},"content":[{"type":"text","text":"{\"appHandle\":\"BD22:app:3\",\"name\":\"Sublime Text\",\"bundleId\":\"com.sublimetext.4\",\"running\":true}"}]}}"#;
@@ -811,16 +582,9 @@ mod tests {
     }
 
     #[test]
-    fn multi_frame_stream_decodes_all_frames() {
-        // 用真实日志里的前两帧验证「一次喂一大段也能逐帧解开、且不丢字节」
-        let Some(path) = newest_session_file() else {
-            return;
-        };
-        let Ok(data) = std::fs::read(&path) else { return };
-        let head = &data[..data.len().min(256 * 1024)];
-        let (text, used) = decode_frames(head, &[]);
-        assert!(used > 0, "至少解出第一帧");
-        assert!(std::str::from_utf8(&text).is_ok(), "解出来应该是 UTF-8");
-        assert!(text.starts_with(b"{\"type\""), "第一行应是 JSONL 事件");
+    fn non_cua_events_and_garbage_are_ignored() {
+        assert!(parse(r#"{"type":"tool/ptc-dispatch","seq":1,"time":1,"data":{"name":"bash","arguments":{}}}"#).is_none());
+        assert!(parse("not json").is_none());
+        assert!(parse("").is_none());
     }
 }

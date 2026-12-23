@@ -145,7 +145,7 @@ fi
 # Contents/Resources/embed/<名>/index.js 找，缺一个就跳过那个插件（见
 # src/host/bridge.rs 的 PLUGIN_DIRS），所以每个包都要成对拷。加新插件时
 # 这里和 bridge.rs 的列表要一起加。
-for NAME in dshx-workspace-drop dshx-notify; do
+for NAME in dshx-workspace-drop dshx-notify cua-preview; do
   SRC="$ROOT/plugins/$NAME"
   [ -d "$SRC" ] || continue
   DEST="$APP/Contents/Resources/embed/$NAME"

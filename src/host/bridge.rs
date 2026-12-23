@@ -17,9 +17,10 @@ use crate::support::paths;
 
 /// 插件目录名列表（源码树 `plugins/<名字>`，App 包 `Resources/embed/<名字>`）。
 ///
-/// 每个都是独立的包：拖拽桥（添加工作区）、消息提醒（会话状态 → 壳）。
+/// 每个都是独立的包：拖拽桥（添加工作区）、消息提醒（会话状态 → 壳）、
+/// CUA 预览（会话事件流 → 浮窗）。
 /// 按顺序插进补丁，互不依赖；缺哪个就跳过哪个，不拖累别的。
-const PLUGIN_DIRS: &[&str] = &["dshx-workspace-drop", "dshx-notify"];
+const PLUGIN_DIRS: &[&str] = &["dshx-workspace-drop", "dshx-notify", "cua-preview"];
 /// 宿主半入口；客户端半由它所在包的 `exports["./client"]` 决定
 const ENTRY: &str = "index.js";
 /// 覆盖层文件名（放数据目录，随时可覆盖重写）
@@ -70,16 +71,7 @@ pub fn patch_file() -> Option<PathBuf> {
         return None;
     }
 
-    let mut yml = String::from(
-        "# 由 DSH X 生成：把壳自带的页内桥挂进本次 dsh 启动（--patch 只对这次进程生效）。\n\
-         # 别手改：每次拉起 dsh 都会覆盖。\n\
-         - insert:\n",
-    );
-    for dir in &dirs {
-        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let url = file_url(&dir.join(ENTRY));
-        yml.push_str(&format!("    - id: {name}\n      name: '{url}'\n"));
-    }
+    let yml = patch_yaml(&dirs);
 
     let path = paths::support_dir(PATCH_NAME);
     if let Some(parent) = path.parent() {
@@ -90,6 +82,26 @@ pub fn patch_file() -> Option<PathBuf> {
         return None;
     }
     Some(path)
+}
+
+/// 当前这台机器上会生成的覆盖层正文（自检 `DSH_X_BRIDGE_TEST` 用）。
+pub fn patch_text() -> String {
+    patch_yaml(&plugin_dirs())
+}
+
+/// 覆盖层正文：每个插件一条 `id` + `file://` 入口，顺序即 `PLUGIN_DIRS`。
+fn patch_yaml(dirs: &[PathBuf]) -> String {
+    let mut yml = String::from(
+        "# 由 DSH X 生成：把壳自带的页内桥挂进本次 dsh 启动（--patch 只对这次进程生效）。\n\
+         # 别手改：每次拉起 dsh 都会覆盖。\n\
+         - insert:\n",
+    );
+    for dir in dirs {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let url = file_url(&dir.join(ENTRY));
+        yml.push_str(&format!("    - id: {name}\n      name: '{url}'\n"));
+    }
+    yml
 }
 
 /// 拉起 dsh 的前置参数；插件不可用时返回空表（行为与改造前完全一致）。
@@ -122,8 +134,8 @@ fn file_url(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::file_url;
-    use std::path::Path;
+    use super::{file_url, patch_yaml, ENTRY, PLUGIN_DIRS};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn file_url_encodes_spaces_and_unicode() {
@@ -132,5 +144,24 @@ mod tests {
             "file:///Users/a%20b/DSH%20X/%E4%B8%AD%E6%96%87/index.js"
         );
         assert_eq!(file_url(Path::new("/a/b.js")), "file:///a/b.js");
+    }
+
+    #[test]
+    fn patch_lists_every_plugin_in_order() {
+        // 三个页内桥都要挂上，顺序就是 PLUGIN_DIRS 的顺序（后插的覆盖前面的同名服务）。
+        let dirs: Vec<PathBuf> = PLUGIN_DIRS
+            .iter()
+            .map(|name| PathBuf::from(format!("/App/Contents/Resources/embed/{name}")))
+            .collect();
+        let yml = patch_yaml(&dirs);
+        assert!(yml.starts_with("# 由 DSH X 生成"), "开头是给人看的那段说明");
+        assert!(yml.contains("- insert:"), "要插进插入列表");
+        let mut at = 0;
+        for name in PLUGIN_DIRS {
+            let needle = format!("    - id: {name}\n      name: 'file:///App/Contents/Resources/embed/{name}/{ENTRY}'\n");
+            let found = yml[at..].find(&needle).expect("缺插件或缺入口行");
+            at += found + needle.len();
+        }
+        assert_eq!(yml.matches("    - id: ").count(), PLUGIN_DIRS.len());
     }
 }
