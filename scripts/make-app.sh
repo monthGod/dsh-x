@@ -140,17 +140,19 @@ else
   echo "==> 跳过内置插件"
 fi
 
-# ---------------------------------------------------------------- 拖拽插件
-# 拖入文件夹 → 添加工作区：壳启动时把这份插件写进 dsh --patch 的覆盖层。
-# bridge.rs 按 Contents/Resources/embed/<名>/index.js 找它，文件缺一个就退回
-# 「不接管拖拽」，所以这里必须成对拷。
-DROP_SRC="$ROOT/plugins/dshx-workspace-drop"
-if [ -d "$DROP_SRC" ]; then
-  DROP_DEST="$APP/Contents/Resources/embed/dshx-workspace-drop"
-  echo "==> 拖拽插件 dshx-workspace-drop"
-  mkdir -p "$DROP_DEST"
-  cp "$DROP_SRC/package.json" "$DROP_SRC/index.js" "$DROP_SRC/client.js" "$DROP_DEST/"
-fi
+# ---------------------------------------------------------------- 页内桥插件
+# 壳启动时把它们写进 dsh --patch 的覆盖层。bridge.rs 按
+# Contents/Resources/embed/<名>/index.js 找，缺一个就跳过那个插件（见
+# src/host/bridge.rs 的 PLUGIN_DIRS），所以每个包都要成对拷。加新插件时
+# 这里和 bridge.rs 的列表要一起加。
+for NAME in dshx-workspace-drop dshx-notify; do
+  SRC="$ROOT/plugins/$NAME"
+  [ -d "$SRC" ] || continue
+  DEST="$APP/Contents/Resources/embed/$NAME"
+  echo "==> 页内桥插件 $NAME"
+  mkdir -p "$DEST"
+  cp "$SRC/package.json" "$SRC/index.js" "$SRC/client.js" "$DEST/"
+done
 
 # ---------------------------------------------------------------- 签名
 # 没有开发者证书就 ad-hoc 签名：本机自用足够，分发给别人需要真证书 + 公证。

@@ -15,23 +15,29 @@ use std::path::{Path, PathBuf};
 
 use crate::support::paths;
 
-/// 插件目录名（源码树 `plugins/<名字>`，App 包 `Resources/embed/<名字>`）
-const PLUGIN_DIR: &str = "dshx-workspace-drop";
+/// 插件目录名列表（源码树 `plugins/<名字>`，App 包 `Resources/embed/<名字>`）。
+///
+/// 每个都是独立的包：拖拽桥（添加工作区）、消息提醒（会话状态 → 壳）。
+/// 按顺序插进补丁，互不依赖；缺哪个就跳过哪个，不拖累别的。
+const PLUGIN_DIRS: &[&str] = &["dshx-workspace-drop", "dshx-notify"];
 /// 宿主半入口；客户端半由它所在包的 `exports["./client"]` 决定
 const ENTRY: &str = "index.js";
 /// 覆盖层文件名（放数据目录，随时可覆盖重写）
 const PATCH_NAME: &str = "boot.patch.yml";
 
-/// 插件目录：环境变量覆盖 → App 包内置 → 源码树（`cargo run`）。
-pub fn plugin_dir() -> Option<PathBuf> {
+/// 找某个插件目录：环境变量覆盖 → App 包内置 → 源码树（`cargo run`）。
+fn find_plugin(name: &str) -> Option<PathBuf> {
     let candidate = |p: PathBuf| {
         let ok = p.join("package.json").is_file() && p.join(ENTRY).is_file();
         ok.then_some(p)
     };
 
-    if let Some(d) = std::env::var_os("DSH_X_DROP_PLUGIN_DIR") {
-        if !d.is_empty() {
-            return candidate(PathBuf::from(d));
+    // 环境变量只在单插件时代有意义，保持对拖拽桥的兼容；新插件不吃它
+    if name == PLUGIN_DIRS[0] {
+        if let Some(d) = std::env::var_os("DSH_X_DROP_PLUGIN_DIR") {
+            if !d.is_empty() {
+                return candidate(PathBuf::from(d));
+            }
         }
     }
 
@@ -40,7 +46,7 @@ pub fn plugin_dir() -> Option<PathBuf> {
         if let Some(dir) = exe
             .parent()
             .and_then(Path::parent)
-            .map(|c| c.join("Resources/embed").join(PLUGIN_DIR))
+            .map(|c| c.join("Resources/embed").join(name))
         {
             if let Some(hit) = candidate(dir) {
                 return Some(hit);
@@ -49,26 +55,38 @@ pub fn plugin_dir() -> Option<PathBuf> {
     }
 
     // 源码树：cargo 编译期就把绝对路径写进来，dev 下总能命中
-    candidate(Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins").join(PLUGIN_DIR))
+    candidate(Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins").join(name))
 }
 
-/// 写覆盖层，返回它的路径；插件不在或写不出来返回 `None`（退回原生启动）。
+/// 找到的插件目录（按 `PLUGIN_DIRS` 顺序，缺的跳过）。
+pub fn plugin_dirs() -> Vec<PathBuf> {
+    PLUGIN_DIRS.iter().filter_map(|name| find_plugin(name)).collect()
+}
+
+/// 写覆盖层，返回它的路径；插件一个都不在或写不出来返回 `None`（退回原生启动）。
 pub fn patch_file() -> Option<PathBuf> {
-    let dir = plugin_dir()?;
-    let entry = dir.join(ENTRY);
-    let url = file_url(&entry);
-    let yml = format!(
+    let dirs = plugin_dirs();
+    if dirs.is_empty() {
+        return None;
+    }
+
+    let mut yml = String::from(
         "# 由 DSH X 生成：把壳自带的页内桥挂进本次 dsh 启动（--patch 只对这次进程生效）。\n\
          # 别手改：每次拉起 dsh 都会覆盖。\n\
-         - insert:\n    - id: {PLUGIN_DIR}\n      name: '{url}'\n"
+         - insert:\n",
     );
+    for dir in &dirs {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let url = file_url(&dir.join(ENTRY));
+        yml.push_str(&format!("    - id: {name}\n      name: '{url}'\n"));
+    }
 
     let path = paths::support_dir(PATCH_NAME);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Err(e) = std::fs::write(&path, yml) {
-        eprintln!("[DSH X] 写拖拽桥覆盖层失败 {}: {e}", path.display());
+        eprintln!("[DSH X] 写页内桥覆盖层失败 {}: {e}", path.display());
         return None;
     }
     Some(path)

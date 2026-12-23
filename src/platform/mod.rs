@@ -8,4 +8,5 @@ pub mod filedialog;
 pub mod guest;
 pub mod live;
 pub mod mac;
+pub mod notify;
 pub mod window;

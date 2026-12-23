@@ -42,6 +42,16 @@ pub struct App {
     /// 页面已经被卸载（进程都退了）。只有这种情况下唤醒才需要重新导航；
     /// 只是把窗口藏起来的话原样亮出来就行，不能重载。
     pub hibernated: bool,
+    /// 待你处理的会话数（页面报送）：完成未读 + 等你回答。Dock 角标用它。
+    pub unread: usize,
+    /// 正在跑的会话数（页面报送）：>0 时推迟休眠。
+    pub busy: usize,
+    /// busy 从 0 变正的时刻：推迟同时长有上限（不能因为有长任务永不休眠）。
+    pub busy_since: Option<Instant>,
+    /// 唤醒后要打开的会话：页面还没就绪时先记着，桥装好了再回放。
+    pub pending_open: Option<String>,
+    /// 最近一次「需要你」的会话：点 Dock 图标回到窗口时打开它。
+    pub last_attention: Option<String>,
 }
 
 impl App {
@@ -57,6 +67,11 @@ impl App {
             reuse_mode: false,
             renderer_retried: false,
             hibernated: false,
+            unread: 0,
+            busy: 0,
+            busy_since: None,
+            pending_open: None,
+            last_attention: None,
         }
     }
 
@@ -131,6 +146,46 @@ impl App {
         use tao::platform::macos::WindowExtMacOS;
         let ns = self.window.ns_window() as *mut objc2::runtime::AnyObject;
         crate::platform::drop::dump_content_view(ns);
+    }
+
+    // ---------- 消息提醒 ----------
+
+    /// 页面是不是真的活着。不能只看 `ui`：休眠之后 `ui` 仍是 `Ready`，
+    /// 但页面进程已经被杀，此时调 JS 什么也回不来。
+    pub fn page_alive(&self) -> bool {
+        matches!(self.ui, Ui::Ready) && !self.hibernated
+    }
+
+    /// 让页面打开某个会话。
+    ///
+    /// 走页面里的提醒桥 `globalThis.__dshxNotify.openSession(id)`（见
+    /// plugins/dshx-notify/client.js），底层是 `uiWorkspace.openSession`。
+    /// 桥不在（页面没起来/插件没挂上）时返回 false，由调用方决定是丢弃
+    /// 还是留到 `BridgeReady` 再回放。
+    pub fn open_session(&self, session_id: &str) -> bool {
+        let js = format!(
+            "(function() {{\
+               var bridge = globalThis.__dshxNotify;\
+               if (!bridge || typeof bridge.openSession !== 'function') return 'bridge-missing';\
+               try {{\
+                 bridge.openSession({id}).then(\
+                   function (ok) {{ console.log('[DSH X] 打开提醒会话', ok); }},\
+                   function (error) {{ console.error('[DSH X] 打开提醒会话失败', error); }}\
+                 );\
+                 return 'ok';\
+               }} catch (error) {{ return 'threw: ' + error; }}\
+             }})()",
+            id = crate::support::js::js_str(session_id),
+        );
+        match self.webview.evaluate_script_with_callback(&js, move |out| {
+            eprintln!("[DSH X] 打开提醒会话: {out}");
+        }) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("[DSH X] 打开提醒会话失败: {e}");
+                false
+            }
+        }
     }
 
     /// 非 macOS 上没有可打印的视图树。
@@ -370,6 +425,28 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
             }
             if body.contains("dshx:retry") {
                 let _ = p_ipc.send_event(UserEvent::Retry);
+            }
+            // 消息提醒：页面把「需要你」的时刻、待处理数、在跑数报上来。
+            // 前缀必须在这条链里先认，别掉进下面的日志分支。
+            if let Some(rest) = body.strip_prefix("dshx:attention:") {
+                let _ = p_ipc.send_event(UserEvent::Attention(rest.to_string()));
+                return;
+            }
+            if let Some(rest) = body.strip_prefix("dshx:unread:") {
+                if let Ok(n) = rest.trim().parse::<usize>() {
+                    let _ = p_ipc.send_event(UserEvent::Unread(n));
+                }
+                return;
+            }
+            if let Some(rest) = body.strip_prefix("dshx:busy:") {
+                if let Ok(n) = rest.trim().parse::<usize>() {
+                    let _ = p_ipc.send_event(UserEvent::Busy(n));
+                }
+                return;
+            }
+            if body.starts_with("dshx:bridge-ready") {
+                let _ = p_ipc.send_event(UserEvent::BridgeReady);
+                return;
             }
             // 页面侧的探针（目前是刷新按钮落位后的真实矩形），调试时打到日志里。
             else if let Some(note) = body.split("dshx:log:").nth(1) {

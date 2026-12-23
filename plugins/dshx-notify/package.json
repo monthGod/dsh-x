@@ -1,0 +1,16 @@
+{
+  "name": "dshx-notify",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH X 壳的页内桥：会话需要你时通知壳（客户端半订阅 uiSession.sessionStatus，暴露 __dshxNotify.openSession）",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web"
+    }
+  }
+}

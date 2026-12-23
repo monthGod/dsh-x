@@ -303,6 +303,45 @@ open "target/dist/DSH X.app"
 
 ---
 
+## 7.2 消息提醒（横幅 / Dock 角标 / 弹跳 / 点回会话）
+
+壳关在后台时，会话跑完、等你批准、问你问题这三种「需要你」的时刻要能看见。
+四条通路按「用户此刻在不在看」分级：
+
+| 情形 | 壳做什么 |
+|---|---|
+| 窗口可见 **且** App 在前台 | 什么都不做，只留一行调试日志——人正看着，别打扰 |
+| 藏在后台 | ① Dock 图标弹一下（`requestUserAttention:`，`NSInformationalRequest = 10`，5 秒节流）；② 有通知权限再发一条系统横幅；③ Dock 角标 = 待处理数 |
+| 点横幅 / 点 Dock / 托盘「打开」 | 唤醒窗口并**打开那条会话**（页面已休眠就先记 `pending_open`，桥就绪后补上） |
+| 有会话在跑 | 休眠往后推（否则页面一卸，跑完的结果根本没人在页面上报），**最多推 30 分钟**——长任务不能把内存一直占着 |
+
+实现分三块，各管一段：
+
+| 半边 | 位置 | 干什么 |
+|---|---|---|
+| 页内半 | `plugins/dshx-notify/client.js` | 订阅 `uiSession.sessionStatus`——**跟侧栏未读红点同一份状态**，所以「前台正开着的那个会话，又一次完成不算未读」这条规则天然一致。差分出三类事件：`completionUnread` 由假变真 → 完成（带 `completionFailed`）；`pendingInteraction` 变化 → 等批准 / 等回答；`running` 计数 → 在跑几个。凑成 `dshx:attention/<unread>/<busy>` 三条 IPC，并暴露 `globalThis.__dshxNotify.openSession(id)` 给壳回调（不走 `__dshxShell`：拖拽插件把它 `Object.freeze` 了）。 |
+| 壳 | `src/app/shell.rs` + `src/main.rs` | 认三条 IPC（必须排在 `dshx:log:` 那条链**前面**）、`UserEvent::{Attention, AttentionClick, Unread, Busy, BridgeReady}`；横幅标题按 kind 映射（done+failed → 会话失败）、正文用会话标题（`SessionSummary.displayTitle`）；点横幅 → `AttentionClick` → `wake()` + 页面里调 `openSession`。 |
+| 系统 | `src/platform/notify.rs` | `dlopen` 运行系统的 `UserNotifications.framework`，类名运行时取——**链接期不依赖**它，老系统/未打包成 `.app` 时只是没有横幅，角标和弹跳照旧。横幅点击由 `UNUserNotificationCenterDelegate` 的 `didReceiveNotificationResponse:` 接回来，`userInfo[@"session"]` 带会话 id。 |
+
+边界与已知情况：
+
+- **通知权限只影响横幅**。第一次启动会弹「DSH X 想给你发通知」；不给也还有 Dock 角标 + 弹跳
+  （这两样不需要任何权限）。没授权时 `addNotificationRequest` 静默丢弃，日志里照常有「提醒」那行。
+- **必须先打包成 `.app`**：`UNUserNotificationCenter` 在无 bundle 的裸二进制里会直接抛异常。
+  `available()` 先看 bundle id 再看框架，非 `.app` 形态自动退回「只有角标 + 弹跳」。
+- **`completionHandler` 不能在这里就撒手**（踩过一次，见 §8）。`addNotificationRequest:withCompletionHandler:`
+  不保证把 block 拷走，`RcBlock` 一 drop 回调就成了野指针：崩在
+  `dispatch_call_block_and_release` 调 invoke 那一下，`EXC_BAD_ACCESS / SIGBUS`。
+  现在统一用 `handler()` 把那一份引用交给系统（进程结束才回收，一次几十字节）。
+- **前台判定要两个条件**：`window.is_visible() && NSApp.isActive`。只看 `isActive` 会把
+  「窗口藏了但 App 还是活动应用」算成「人在看」，横幅就永远不出来。
+- `DSH_X_NOTIFY_TEST=<会话 id>` 是自检钩子：页面桥就绪后自动走一遍
+  「藏窗口 → 合成一条回答完成 → 角标 2 → 模拟点横幅 → 打开会话 → 角标清零」。
+- `DSH_X_NOTIFY_NOASK=1` 只查授权状态（`getNotificationSettingsWithCompletionHandler:`），
+  不弹系统授权框——自测用，免得每跑一次都打断人。
+
+---
+
 ## 8. 关键设计决策与教训
 
 | 决策 | 原因 |
@@ -340,6 +379,73 @@ helper 后旧授权本来就对不上，pin 路径并不能跨升级保住授权
 旧实现还要写 `cua-helper.yml`，正好触发上一条「整份替换插件配置」。若将来必须用 patch，
 只能带 `config:` 之外的字段，或先读原配置再写回整份。
 
+### 教训：completion block 交给 ObjC 之后不能再自己撒手
+
+第一版消息提醒在 `addNotificationRequest:withCompletionHandler:` 里传了 `&*block`，
+`banner()` 一返回 `RcBlock` 就析构。日志看着一切正常（「提醒 回答完成」那行都打出来了），
+一两百毫秒后整个 App 直接没——崩溃报告是
+`EXC_BAD_ACCESS (SIGBUS)`，栈顶没有符号（PC 落在数据里），
+frame 1 是 `_dispatch_call_block_and_release`：
+
+```
+0  ???                        <-- invoke 指针已经是垃圾
+1  libdispatch _dispatch_call_block_and_release
+2  libdispatch _dispatch_client_callout
+3  CoreFoundation __CFRUNLOOP_IS_SERVICING_THE_MAIN_DISPATCH_QUEUE__
+```
+
+也就是说：**框架没把 block 拷走**，回调被 libdispatch 从队列里取出来时，
+那块内存早就还回去了。现在统一走 `notify::handler()`：`RcBlock::as_ptr` 取出薄指针，
+`mem::forget` 把那份 +1 引用交给系统，进程结束才回收。
+
+同一类坑还有两处：`requestAuthorizationWithOptions:` 与
+`getNotificationSettingsWithCompletionHandler:`，一并改成 `handler()`。
+
+判据：**任何传给 ObjC 的 completion handler，只要不能在调用返回时确定框架已经
+Block_copy，就必须由我们保证它的寿命**。角标（`setBadgeLabel:`）和弹跳
+（`requestUserAttention:`）不用 block，所以一直没被这个问题咬到。
+
+### 教训：ObjC block 的 `invoke` 在偏移 **16**，不在 24
+
+修好上面的野指针之后，真点一次横幅又是同一个 `SIGBUS`，但栈不一样了：
+
+```
+0  ??  __block_descriptor_80_e8_32o40o48r_e5_v8?0l   <-- PC 落在 block 元数据里
+1  DSH X                                   (我们的 delegate)
+2  UserNotifications -[UNUserNotificationCenter didReceiveNotificationResponse:withCompletionHandler:]
+3  libdispatch _dispatch_call_block_and_release
+```
+
+自己解 block 布局时把 `flags` / `reserved` 都写成了 `usize`：
+
+```rust
+isa: *const c_void, flags: usize, reserved: usize, invoke: Option<fn(*mut c_void)>
+```
+
+真实 ABI 是 `isa | int32_t flags | int32_t reserved | invoke | descriptor`
+——两个 4 字节字段，`invoke` 在 24 字节结构的偏移 **16**。按两个 `usize` 算，
+`invoke` 读到的是偏移 24 的 **descriptor 指针**，跳过去就落进块描述符的数据里，
+符号就是那个 `__block_descriptor_…`。
+
+现在把这些手写布局全删了，直接 `block2::Block::call`（它的 `BlockHeader` 就是
+真实 ABI）。别为了「少引一个 crate」手写 ABI 结构——省下的依赖远不值一次线上崩溃。
+
+### 教训：壳崩了也要把 dsh 子进程带走
+
+`SIGBUS` 那两次崩溃，App 死了但 `dsh web` 还活着（PPID 变成 1），继续占着端口，
+下次启动只能换新端口。现在 `install_exit_signal_handlers()` 除了
+`SIGTERM/SIGINT/SIGHUP`，还给 `SIGSEGV/SIGBUS/SIGABRT/SIGILL/SIGFPE` 装了
+`on_fatal_signal`：先 `kill(-pgid, SIGKILL)` 带走子进程组，再恢复默认处理重发信号
+——这样崩溃报告照常生成，排障不受影响。
+
+### 自测：怎么在不点通知的前提下验真回调
+
+页内合成的 `AttentionClick` 走的是我们自己发的事件，**碰不到**
+`userNotificationCenter:didReceiveNotificationResponse:`。补了
+`DSH_X_NOTIFY_SELFTEST=1`：拿真 delegate 实例 `msg_send` 那两个回调，
+response 传 nil、completion 用堆块顶替，验的正是「拿到 completion → 调它」。
+这次修复后日志是「delegate 两个回调都走通，completion 共调用 2 次」。
+
 状态查询：`cua::helper::status()` → `HelperStatus { path, executable, authorized }`。
 TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「`.app` 里有可执行二进制」
 代理（不可执行时勾了也跑不起来）；菜单/诊断读同一份，找不到时日志给出重装指引。
@@ -376,6 +482,10 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 | `DSH_X_EMBED_DIR` | 包内 | 内置插件源目录（调试打包用） |
 | `DSH_X_DROP_PLUGIN_DIR` | 自动 | 拖拽插件目录（覆盖 `Resources/embed` 与源码树两处查找） |
 | `DSH_X_DROP_TEST` | 空 | 自检：填一个文件夹绝对路径，页面起来 3s 后当作一次「拖入文件夹」处理 |
+| `DSH_X_NOTIFY_TEST` | 空 | 自检：页面桥就绪后合成「藏窗口 → 提醒 → 点横幅 → 打开会话」整条流程 |
+| `DSH_X_NOTIFY_NOASK` | 关 | 自测用：只查通知授权状态，不弹系统授权框 |
+| `DSH_X_NOTIFY_TEST_KEEP` | 关 | 配合 `DSH_X_NOTIFY_TEST`：只摆横幅，不合成「点横幅」 |
+| `DSH_X_NOTIFY_SELFTEST` | 关 | 自测：用真 delegate 走一遍两个系统回调入口（验 completion 调用） |
 | `DSH_X_EMBED_TEST` / `DSH_X_RESOLVE_TEST` | — | 自检：装插件 / 解析 dsh 路径，打印后退出 |
 | `DSH_X_TRACE_GUEST` / `DSH_X_GUEST_SMOKE` / `DSH_X_AUTO_PROBE` | 关 | 官网子 WebView 排障 |
 | `DSH_X_AUTOHIDE_SECS` / `DSH_X_AUTOSHOW_SECS` | 空 | 压测用：自动隐藏/唤醒 |

@@ -83,6 +83,16 @@ pub enum UserEvent {
     DropFromPage,
     /// 页面还不肯收文件拖拽时，隔几秒再扫一次拖拽目的地
     RescanDrop,
+    /// 页面里出现「需要你」的事（完成/等你审批/等你回答），JSON 见 plugins/dshx-notify/client.js
+    Attention(String),
+    /// 用户点了系统横幅：唤醒并打开这个会话
+    AttentionClick(String),
+    /// 待你处理的会话数（Dock 角标）
+    Unread(usize),
+    /// 正在跑的会话数（有它在跑就推迟休眠）
+    Busy(usize),
+    /// 页面里的提醒桥装好了：可以回放「唤醒后打开某个会话」
+    BridgeReady,
     /// 仅测试用：自动隐藏
     AutoHide,
 }
@@ -112,6 +122,30 @@ fn install_exit_signal_handlers() {
         unsafe {
             libc::signal(sig, on_exit_signal as *const () as libc::sighandler_t);
         }
+    }
+    for sig in [libc::SIGSEGV, libc::SIGBUS, libc::SIGABRT, libc::SIGILL, libc::SIGFPE] {
+        unsafe {
+            libc::signal(sig, on_fatal_signal as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+/// 壳自己崩了（段错误/总线错误…）时也要把 dsh 子进程带走。
+///
+/// 不这么做，壳一崩 `dsh web` 就成了孤儿继续占着端口，下次启动只能换新端口——
+/// 用户看到的是「App 崩了，但后台还挂着一个服务」。
+/// 这里只做 async-signal-safe 的事：SIGKILL 子进程组，恢复默认处理再重发信号，
+/// 让系统照常写崩溃报告（调试这几类崩溃全靠它）。
+extern "C" fn on_fatal_signal(sig: libc::c_int) {
+    let pgid = supervisor::pgid();
+    if pgid > 0 {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
     }
 }
 
@@ -389,8 +423,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let hibernate_after = Duration::from_secs(shell.cfg.hibernate_secs);
 
+    // 有会话在跑时休眠最多推迟这么久：长任务不能把内存一直占着
+    const BUSY_DEFER_MAX: Duration = Duration::from_secs(30 * 60);
+
     // 两个计时器：隐藏多久卸页面 / 隐藏多久停 dsh
     let mut hibernate_at: Option<Instant> = None;
+    // 上次弹 Dock 图标的时间：短时间多条通知只弹一次
+    let mut bounce_at: Option<Instant> = None;
     // 「开发者功能」上次触发时间：辅助功能路径会重复派发，见下方的去抖
     let mut dev_toggle_at: Option<Instant> = None;
     // 渲染进程看门狗：每 20s 摸一下页面进程
@@ -399,6 +438,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let watch_interval = Duration::from_secs(20);
 
     println!("[DSH X] pid={} base={}", std::process::id(), shell.base());
+
+    // 系统横幅：打包成 .app 才有 bundle id，dev 下自动跳过（只用角标 + 弹跳）
+    crate::platform::notify::install();
+    if crate::support::env::flag("DSH_X_NOTIFY_SELFTEST") {
+        crate::platform::notify::selftest_delegate();
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -645,8 +690,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 UserEvent::Show => {
                     eprintln!("[DSH X] {} Show 事件", stamp());
+                    // 点 Dock/托盘把窗口叫回来时，如果藏着没看的提醒，
+                    // 顺手打开最近一条——这就是「点一下回到出事的地方」。
+                    let was_hidden = !shell.window.is_visible();
                     hibernate_at = None;
                     shell.wake(&proxy);
+                    if was_hidden {
+                        open_last_attention(&mut shell);
+                    }
                     // 托盘点击：窗口聚焦之后再补弹下拉。用「延迟再发一个事件」
                     // 而不是直接调：菜单要在「窗口变 key」这一轮结束之后才弹，
                     // 否则 AppKit 激活窗口时顺手就把菜单收掉了。
@@ -689,6 +740,126 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let now = Instant::now();
                     hibernate_at = Some(now + hibernate_after);
                 }
+                // 页面里出现了「需要你」的事：不在前台就提醒（角标/弹跳/横幅）
+                UserEvent::Attention(text) => {
+                    let info: serde_json::Value = match serde_json::from_str(&text) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("[DSH X] 提醒 JSON 解析失败: {e}");
+                            serde_json::Value::Null
+                        }
+                    };
+                    let field = |key: &str| info.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let kind = field("kind");
+                    let session = field("session");
+                    let title = field("title");
+                    let failed = info.get("failed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !session.is_empty() {
+                        shell.last_attention = Some(session.clone());
+                    }
+                    // 前台且窗口可见 = 用户正看着，不打扰（横幅/弹跳都免了）
+                    if shell.window.is_visible() && crate::platform::notify::app_active() {
+                        eprintln!("[DSH X] {} 提醒({kind}): 前台可见，不打扰", stamp());
+                    } else {
+                        let headline = match (kind.as_str(), failed) {
+                            ("done", true) => "会话失败",
+                            ("done", false) => "回答完成",
+                            ("approval", _) => "等你批准",
+                            ("question", _) => "等你回答",
+                            _ => "需要你处理",
+                        };
+                        let body = if title.is_empty() {
+                            format!("会话 {}", session.chars().take(8).collect::<String>())
+                        } else {
+                            title.clone()
+                        };
+                        let now = Instant::now();
+                        if bounce_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(5)) {
+                            bounce_at = Some(now);
+                            crate::platform::notify::bounce();
+                        }
+                        eprintln!("[DSH X] {} 提醒 {headline}: {body}", stamp());
+                        crate::platform::notify::banner(headline, &body, &session);
+                    }
+                }
+                // 点了系统横幅：唤醒 → 打开那条会话
+                UserEvent::AttentionClick(session) => {
+                    eprintln!("[DSH X] {} 横幅点击 → 打开会话 {session}", stamp());
+                    hibernate_at = None;
+                    shell.pending_open = Some(session);
+                    shell.wake(&proxy);
+                    if shell.page_alive() {
+                        if let Some(id) = shell.pending_open.take() {
+                            shell.open_session(&id);
+                        }
+                    }
+                }
+                UserEvent::Unread(count) => {
+                    shell.unread = count;
+                    if debug() {
+                        eprintln!("[DSH X] {} 未读角标 = {count}", stamp());
+                    }
+                    crate::platform::notify::set_badge(count);
+                }
+                // 页面报送「正在跑几个会话」：>0 就推迟休眠，0 了恢复计时
+                UserEvent::Busy(count) => {
+                    if count > 0 && shell.busy == 0 {
+                        shell.busy_since = Some(Instant::now());
+                    } else if count == 0 {
+                        shell.busy_since = None;
+                        // 跑完了还藏着：重新给一个完整的休眠倒计时，
+                        // 让提醒先送到用户眼前，别刚出结果就把页面卸了
+                        if !shell.window.is_visible() {
+                            hibernate_at = Some(Instant::now() + hibernate_after);
+                        }
+                    }
+                    shell.busy = count;
+                    if debug() {
+                        eprintln!(
+                            "[DSH X] {} 在跑会话 = {count}（休眠{}）",
+                            stamp(),
+                            if count > 0 { "推迟中" } else { "照常" }
+                        );
+                    }
+                }
+                // 页面桥装好了：把「唤醒时要打开哪个会话」补上
+                UserEvent::BridgeReady => {
+                    if debug() {
+                        eprintln!("[DSH X] {} 页内提醒桥就绪", stamp());
+                    }
+                    if let Some(id) = shell.pending_open.take() {
+                        if !shell.open_session(&id) {
+                            shell.pending_open = Some(id);
+                        }
+                    }
+                    // 自测：`DSH_X_NOTIFY_TEST=<会话 id>` 在页面桥就绪后走一遍
+                    // 真实顺序（先藏窗口 → 提醒 → 点横幅），用来验角标/弹跳/横幅/
+                    // 回跳这一路，不靠真空跑一轮 agent。
+                    if let Some(spec) = crate::support::env::opt("DSH_X_NOTIFY_TEST") {
+                        eprintln!("[DSH X] 自测：合成提醒流程 session={spec}");
+                        let _ = proxy.send_event(UserEvent::AutoHide);
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1200));
+                            let payload = format!(
+                                "{{\"kind\":\"done\",\"session\":\"{spec}\",\"title\":\"自测会话\",\"failed\":false}}"
+                            );
+                            let _ = p.send_event(UserEvent::Attention(payload));
+                            let _ = p.send_event(UserEvent::Unread(2));
+                            // `DSH_X_NOTIFY_TEST_KEEP=1`：只把横幅摆在那儿，不合成
+                            // 「点了横幅」，留给真人在系统横幅上点一下——点横幅走的是
+                            // UNUserNotificationCenter delegate，这条路合成事件覆盖不到。
+                            if crate::support::env::flag("DSH_X_NOTIFY_TEST_KEEP") {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(1500));
+                            // 相当于用户点了横幅：唤醒 + 打开这个会话
+                            let _ = p.send_event(UserEvent::AttentionClick(spec.clone()));
+                            std::thread::sleep(Duration::from_millis(2500));
+                            let _ = p.send_event(UserEvent::Unread(0));
+                        });
+                    }
+                }
                 UserEvent::Quit => {
                     supervisor::stop();
                     *control_flow = ControlFlow::Exit;
@@ -723,8 +894,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 点 Dock 图标 → 恢复
             Event::Reopen { .. } => {
                 eprintln!("[DSH X] {} Reopen 事件", stamp());
+                let was_hidden = !shell.window.is_visible();
                 hibernate_at = None;
                 shell.wake(&proxy);
+                if was_hidden {
+                    open_last_attention(&mut shell);
+                }
             }
 
             Event::MainEventsCleared => {
@@ -787,9 +962,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 if let Some(at) = hibernate_at {
                     if now >= at {
-                        hibernate_at = None;
-                        if !shell.window.is_visible() {
-                            shell.hibernate_page();
+                        // 有会话在跑就先别卸页面：WebContent 一卸，结果就没人
+                        // 通知你了。推迟有上限（BUSY_DEFER_MAX），长任务不能把
+                        // 内存一直占着；到点照样休眠。
+                        let busy_recent = shell.busy > 0
+                            && shell
+                                .busy_since
+                                .is_some_and(|since| now.duration_since(since) < BUSY_DEFER_MAX);
+                        if busy_recent {
+                            hibernate_at = Some(now + Duration::from_secs(15));
+                        } else {
+                            hibernate_at = None;
+                            if !shell.window.is_visible() {
+                                shell.hibernate_page();
+                            }
                         }
                     }
                 }
@@ -842,6 +1028,22 @@ fn single_instance(cfg: &Config) -> Option<std::fs::File> {
 }
 
 /// 把已有实例叫到前台（NSRunningApplication activate）
+/// 从隐藏状态被叫回来时，顺手打开最近一条提醒的会话。
+///
+/// 有没看的提醒才算数（`unread > 0`）——没有就是普通唤回，不该乱切会话。
+/// 页面还活着就直接开；已经休眠就记下来，等页内桥就绪（`BridgeReady`）再补。
+fn open_last_attention(shell: &mut App) {
+    if shell.unread == 0 {
+        return;
+    }
+    let Some(id) = shell.last_attention.clone() else { return };
+    if shell.page_alive() {
+        shell.open_session(&id);
+    } else {
+        shell.pending_open = Some(id);
+    }
+}
+
 fn activate_existing() {
     let Ok(s) = std::fs::read_to_string(crate::support::paths::instance_pid()) else {
         return;
