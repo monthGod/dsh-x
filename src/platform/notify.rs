@@ -1,8 +1,7 @@
-//! 桌面提醒：Dock 角标、图标弹跳、系统横幅。
+//! 桌面提醒：Dock 角标、系统横幅。
 //!
 //! 三条通道，按可用性降级：
-//!   1. Dock 角标（`NSDockTile setBadgeLabel:`）+ 图标弹跳
-//!      （`NSApplication requestUserAttention:`）——任何形态都能用，无权限；
+//!   1. Dock 角标（`NSDockTile setBadgeLabel:`）——任何形态都能用，无权限；
 //!   2. 系统横幅（UserNotifications）——**只有打包成 .app 且有 bundle id 才可用**。
 //!      `cargo run` 下没有 bundle id，`UNUserNotificationCenter` 直接不可用，
 //!      所以这里只做能力探测，不能当唯一通道；
@@ -120,7 +119,7 @@ pub fn available() -> bool {
 /// 启动时调一次：装上横幅 delegate、问一次通知权限。不可用就静默跳过。
 pub fn install() {
     if !available() {
-        eprintln!("[DSH X] 系统横幅不可用（需要打包成 .app），提醒只用 Dock 角标 + 弹跳");
+        eprintln!("[DSH X] 系统横幅不可用（需要打包成 .app），提醒只用 Dock 角标");
         return;
     }
 
@@ -168,7 +167,7 @@ pub fn install() {
     }
 }
 
-/// 发一条横幅。不可用时静默返回（角标/弹跳是另一条路）。
+/// 发一条横幅。不可用时静默返回（角标是另一条路）。
 pub fn banner(title: &str, body: &str, session: &str) {
     if !available() {
         return;
@@ -288,15 +287,6 @@ pub fn set_badge(count: usize) {
             let label = NSString::from_str(&count.to_string());
             let _: () = msg_send![tile, setBadgeLabel: &*label];
         }
-    }
-}
-
-/// 弹一下 Dock 图标（用户切回前台/点击图标就停）。没有权限，任何形态都能用。
-pub fn bounce() {
-    unsafe {
-        let Some(app) = shared_application() else { return };
-        // NSInformationalRequest = 10：温和的一次弹跳
-        let _: isize = msg_send![app, requestUserAttention: 10isize];
     }
 }
 

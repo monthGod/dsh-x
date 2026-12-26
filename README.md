@@ -312,7 +312,7 @@ open "target/dist/DSH X.app"
 
 ---
 
-## 7.2 消息提醒（横幅 / Dock 角标 / 弹跳 / 点回会话）
+## 7.2 消息提醒（横幅 / Dock 角标 / 点回会话）
 
 壳关在后台时，会话跑完、等你批准、问你问题这三种「需要你」的时刻要能看见。
 四条通路按「用户此刻在不在看」分级：
@@ -320,7 +320,7 @@ open "target/dist/DSH X.app"
 | 情形 | 壳做什么 |
 |---|---|
 | 窗口可见 **且** App 在前台 | 什么都不做，只留一行调试日志——人正看着，别打扰 |
-| 藏在后台 | ① Dock 图标弹一下（`requestUserAttention:`，`NSInformationalRequest = 10`，5 秒节流）；② 有通知权限再发一条系统横幅；③ Dock 角标 = 待处理数 |
+| 藏在后台 | ① 有通知权限发一条系统横幅；② Dock 角标 = 待处理数 |
 | 点横幅 / 点 Dock / 托盘「打开」 | 唤醒窗口并**打开那条会话**（页面已休眠就先记 `pending_open`，桥就绪后补上） |
 | 有会话在跑 | 休眠往后推（否则页面一卸，跑完的结果根本没人在页面上报），**最多推 30 分钟**——长任务不能把内存一直占着 |
 
@@ -330,14 +330,14 @@ open "target/dist/DSH X.app"
 |---|---|---|
 | 页内半 | `plugins/dshx-notify/client.js` | 订阅 `uiSession.sessionStatus`——**跟侧栏未读红点同一份状态**，所以「前台正开着的那个会话，又一次完成不算未读」这条规则天然一致。差分出三类事件：`completionUnread` 由假变真 → 完成（带 `completionFailed`）；`pendingInteraction` 变化 → 等批准 / 等回答；`running` 计数 → 在跑几个。凑成 `dshx:attention/<unread>/<busy>` 三条 IPC，并暴露 `globalThis.__dshxNotify.openSession(id)` 给壳回调（不走 `__dshxShell`：拖拽插件把它 `Object.freeze` 了）。 |
 | 壳 | `src/app/shell.rs` + `src/main.rs` | 认三条 IPC（必须排在 `dshx:log:` 那条链**前面**）、`UserEvent::{Attention, AttentionClick, Unread, Busy, BridgeReady}`；横幅标题按 kind 映射（done+failed → 会话失败）、正文用会话标题（`SessionSummary.displayTitle`）；点横幅 → `AttentionClick` → `wake()` + 页面里调 `openSession`。 |
-| 系统 | `src/platform/notify.rs` | `dlopen` 运行系统的 `UserNotifications.framework`，类名运行时取——**链接期不依赖**它，老系统/未打包成 `.app` 时只是没有横幅，角标和弹跳照旧。横幅点击由 `UNUserNotificationCenterDelegate` 的 `didReceiveNotificationResponse:` 接回来，`userInfo[@"session"]` 带会话 id。 |
+| 系统 | `src/platform/notify.rs` | `dlopen` 运行系统的 `UserNotifications.framework`，类名运行时取——**链接期不依赖**它，老系统/未打包成 `.app` 时只是没有横幅，角标照旧。横幅点击由 `UNUserNotificationCenterDelegate` 的 `didReceiveNotificationResponse:` 接回来，`userInfo[@"session"]` 带会话 id。 |
 
 边界与已知情况：
 
-- **通知权限只影响横幅**。第一次启动会弹「DSH X 想给你发通知」；不给也还有 Dock 角标 + 弹跳
-  （这两样不需要任何权限）。没授权时 `addNotificationRequest` 静默丢弃，日志里照常有「提醒」那行。
+- **通知权限只影响横幅**。第一次启动会弹「DSH X 想给你发通知」；不给也还有 Dock 角标
+  （不需要任何权限）。没授权时 `addNotificationRequest` 静默丢弃，日志里照常有「提醒」那行。
 - **必须先打包成 `.app`**：`UNUserNotificationCenter` 在无 bundle 的裸二进制里会直接抛异常。
-  `available()` 先看 bundle id 再看框架，非 `.app` 形态自动退回「只有角标 + 弹跳」。
+  `available()` 先看 bundle id 再看框架，非 `.app` 形态自动退回「只有角标」。
 - **`completionHandler` 不能在这里就撒手**（踩过一次，见 §8）。`addNotificationRequest:withCompletionHandler:`
   不保证把 block 拷走，`RcBlock` 一 drop 回调就成了野指针：崩在
   `dispatch_call_block_and_release` 调 invoke 那一下，`EXC_BAD_ACCESS / SIGBUS`。
@@ -411,8 +411,8 @@ frame 1 是 `_dispatch_call_block_and_release`：
 `getNotificationSettingsWithCompletionHandler:`，一并改成 `handler()`。
 
 判据：**任何传给 ObjC 的 completion handler，只要不能在调用返回时确定框架已经
-Block_copy，就必须由我们保证它的寿命**。角标（`setBadgeLabel:`）和弹跳
-（`requestUserAttention:`）不用 block，所以一直没被这个问题咬到。
+Block_copy，就必须由我们保证它的寿命**。角标（`setBadgeLabel:`）不用 block，
+所以一直没被这个问题咬到。
 
 ### 教训：ObjC block 的 `invoke` 在偏移 **16**，不在 24
 

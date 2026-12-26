@@ -418,8 +418,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 两个计时器：隐藏多久卸页面 / 隐藏多久停 dsh
     let mut hibernate_at: Option<Instant> = None;
-    // 上次弹 Dock 图标的时间：短时间多条通知只弹一次
-    let mut bounce_at: Option<Instant> = None;
     // 「开发者功能」上次触发时间：辅助功能路径会重复派发，见下方的去抖
     let mut dev_toggle_at: Option<Instant> = None;
     // 渲染进程看门狗：每 20s 摸一下页面进程
@@ -429,7 +427,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("[DSH X] pid={} base={}", std::process::id(), shell.base());
 
-    // 系统横幅：打包成 .app 才有 bundle id，dev 下自动跳过（只用角标 + 弹跳）
+    // 系统横幅：打包成 .app 才有 bundle id，dev 下自动跳过（只剩角标）
     crate::platform::notify::install();
     if crate::support::env::flag("DSH_X_NOTIFY_SELFTEST") {
         crate::platform::notify::selftest_delegate();
@@ -730,7 +728,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let now = Instant::now();
                     hibernate_at = Some(now + hibernate_after);
                 }
-                // 页面里出现了「需要你」的事：不在前台就提醒（角标/弹跳/横幅）
+                // 页面里出现了「需要你」的事：不在前台就提醒（角标/横幅）
                 UserEvent::Attention(text) => {
                     let info: serde_json::Value = match serde_json::from_str(&text) {
                         Ok(v) => v,
@@ -747,7 +745,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !session.is_empty() {
                         shell.last_attention = Some(session.clone());
                     }
-                    // 前台且窗口可见 = 用户正看着，不打扰（横幅/弹跳都免了）
+                    // 前台且窗口可见 = 用户正看着，不打扰（横幅也免了）
                     if shell.window.is_visible() && crate::platform::notify::app_active() {
                         eprintln!("[DSH X] {} 提醒({kind}): 前台可见，不打扰", stamp());
                     } else {
@@ -763,11 +761,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             title.clone()
                         };
-                        let now = Instant::now();
-                        if bounce_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(5)) {
-                            bounce_at = Some(now);
-                            crate::platform::notify::bounce();
-                        }
                         eprintln!("[DSH X] {} 提醒 {headline}: {body}", stamp());
                         crate::platform::notify::banner(headline, &body, &session);
                     }
@@ -823,7 +816,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     // 自测：`DSH_X_NOTIFY_TEST=<会话 id>` 在页面桥就绪后走一遍
-                    // 真实顺序（先藏窗口 → 提醒 → 点横幅），用来验角标/弹跳/横幅/
+                    // 真实顺序（先藏窗口 → 提醒 → 点横幅），用来验角标/横幅/
                     // 回跳这一路，不靠真空跑一轮 agent。
                     if let Some(spec) = crate::support::env::opt("DSH_X_NOTIFY_TEST") {
                         eprintln!("[DSH X] 自测：合成提醒流程 session={spec}");
