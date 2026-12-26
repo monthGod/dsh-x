@@ -62,6 +62,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>NSHighResolutionCapable</key>   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key> <true/>
   <key>LSApplicationCategoryType</key> <string>public.app-category.developer-tools</string>
+  <!-- 语音输入：WKWebView 只在 Info.plist 带这条时才暴露 navigator.mediaDevices；
+       缺了它页面插件会报「当前浏览器不支持录音」。camera 同理（权限处理已放行）。 -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>语音输入需要录音，音频只在本机识别或按所选服务发送。</string>
+  <key>NSCameraUsageDescription</key>
+  <string>页面请求摄像头时需要你的许可（目前只用于确认授权）。</string>
   <!-- 从 Finder 双击启动时没有终端，dsh 的 stdout 需要落在日志里 -->
   <key>LSEnvironment</key>
   <dict>

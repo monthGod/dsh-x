@@ -349,6 +349,22 @@ open "target/dist/DSH X.app"
 - `DSH_X_NOTIFY_NOASK=1` 只查授权状态（`getNotificationSettingsWithCompletionHandler:`），
   不弹系统授权框——自测用，免得每跑一次都打断人。
 
+## 7.3 语音输入（麦克风）
+
+页面插件 `@deepseek-ai/dsh-experimental-voice-input` 靠 `getUserMedia` + `MediaRecorder`
+录音，再把音频交给 host 识别。WKWebView 只有在**进程的 Info.plist 里有
+`NSMicrophoneUsageDescription`** 时才暴露 `navigator.mediaDevices`——缺这条时插件直接
+报「当前浏览器不支持录音，请使用支持麦克风的浏览器」，和浏览器本身无关。
+
+| 情形 | 结果 |
+|---|---|
+| 打包后的 `DSH X.app`（`make-app.sh` 写入了麦克风/摄像头用途说明） | `navigator.mediaDevices` 存在；首次录音弹系统「DSH X 想访问麦克风」，允许后正常录音 |
+| `cargo run` / 裸二进制 | 没有 bundle Info.plist → `navigator.mediaDevices` 不存在，语音输入报「不支持录音」。属预期，验语音请用打包后的 App |
+
+页内权限由 wry 的 `with_permission_handler` 直接放行（`PermissionKind::Microphone / Camera`），
+系统那层才弹 TCC 授权框；拒绝后插件报「麦克风权限未开启」。录音只在本地做，
+识别用本地模型还是云端由插件自己的设置决定。
+
 ---
 
 ## 8. 关键设计决策与教训
