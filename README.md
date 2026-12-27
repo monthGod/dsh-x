@@ -153,6 +153,7 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 | `…/DSH X/instance.pid` | 壳（`main.rs` 单实例段） | 当前壳 pid（仅用于「把已有实例叫到前面」） | 可删 |
 | `…/DSH X/dsh.pid` + `dsh.port` | 壳（`host/port.rs`，原子写） | 自己拉起的 dsh 的 pid 与端口（两文件成对读）；崩溃后只用它认领孤儿 | 可删；壳就不再回收上次的 dsh（端口顺延，不会误杀） |
 | `…/DSH X/url.txt` | 壳（`host/auth.rs:24`，0600） | 带 token 的完整访问 URL | 可删；**含访问令牌，别外传** |
+| `…/DSH X/remote.json` | 壳（菜单「编辑远程配置…」写空模板，其余用户改） | 公网地址 `publicUrl` + 额外放行的 authority `trustedHosts`（`host/remote.rs`） | **可以改**：改完点「重新加载远程配置」，不用退 App |
 | `~/Library/Logs/DSH X/DSH X.log`（+ `.1`） | 壳（`main.rs:128`） | 全部 stdout/stderr（含 dsh 输出），2MB 轮转，只留一份 | 可删；`DSH_X_LOG=0` 关掉落盘 |
 | `~/.dsh/`（`DSH_HOME` 可覆盖） | dsh 自己 | `profiles/web/`（`node_modules`、`cordis.patch.yml`）、`sessions/`、`attachments/` | 是用户主目录，随便改；壳只读其中三处（见下） |
 | `~/.dsh/profiles/web/cordis.patch.yml` | **用户 / dsh UI** | 插件配置（含 `ui-cua` 的 helper 路径） | 可以手改；壳**不写**它 |
@@ -253,9 +254,14 @@ open "target/dist/DSH X.app"
 
 - 产出 `target/dist/DSH X.app`：`CFBundleIdentifier=dev.dshx.shell`，版本 0.5.0，
   `LSMinimumSystemVersion=12.0`，`LSEnvironment` 里带 `DSH_X_FROM_BUNDLE=1`。
-- **默认内置插件**（`EMBED=1`）：把 `plugins/dsh-deepseek-chat` 的运行时文件（去掉
-  `src/`、`v3/`、`*.d.ts`、`*.map` 等）复制进 `Contents/Resources/embed/`，首次启动装进
-  `~/.dsh/profiles/web/node_modules`。要小包用 `--no-embed`；`--skip-build` 跳过 cargo。
+- **默认内置插件**（`EMBED=1`）：两个 bundle 各拷一份运行时文件进
+  `Contents/Resources/embed/`，首次启动装进 `~/.dsh/profiles/web/node_modules` 并登记
+  `package.json`：
+  - `dsh-deepseek-chat`：聊天页插件（去掉 `src/`、`v3/`、`*.d.ts`、`*.map` 等）；
+  - `dshx-auth-gate`：账号密码门（`lib/` + `bin/` + `cordis.patch.yml`）。**装进去不等于
+    启用**：没有任何账号时它自己直通（见 §7.4），不会把人锁在自己窗口外。
+
+  要小包用 `--no-embed`；`--skip-build` 跳过 cargo。
 - **ad-hoc 签名**（`codesign --force --deep --sign -`）：没有开发者证书也能跑，但每次重新
   构建签名都会变。**TCC 授权（屏幕录制 / 辅助功能）认的是签名 + bundle id + 路径**：
   换构建、换路径（例如从 `target/dist` 换到 `/Applications`）都要重新授权一次。
@@ -364,6 +370,57 @@ open "target/dist/DSH X.app"
 页内权限由 wry 的 `with_permission_handler` 直接放行（`PermissionKind::Microphone / Camera`），
 系统那层才弹 TCC 授权框；拒绝后插件报「麦克风权限未开启」。录音只在本地做，
 识别用本地模型还是云端由插件自己的设置决定。
+
+---
+
+## 7.4 远程访问（局域网 / 公网 + 账号密码门）
+
+两个插件各管一段，**壳只负责把参数传给 dsh**，不参与鉴权：
+
+| 层 | 谁做 | 作用 |
+|---|---|---|
+| 传输 | 用户自己的 frp / 反代 | 把公网域名打到本机端口 |
+| 放行 | dsh 的 `--public-url` / `--trusted-host`，由壳从 `remote.json` 读出后透传 | 不配就 403 `UntrustedHost`：dsh 只认回环来的 Host |
+| 认证 | 插件 `dshx-auth-gate` | 账号+密码换 30 天 cookie，挡住所有页内与 API 请求 |
+
+配置走 `~/Library/Application Support/DSH X/remote.json`：
+
+```json
+{
+  "port": 3280,
+  "publicUrl": "https://d.xfeng.cc",
+  "trustedHosts": ["d.xfeng.cc", "192.168.31.149:3280"]
+}
+```
+
+- `port`：固定本机监听端口。隧道那边写死了「域名 → 本机端口」（例如 frpc 的
+  `d-site` → `127.0.0.1:3280`），端口每次自己挑就会时通时不通。优先级：
+  `DSH_X_PORT` > 本字段 > 默认 3380（被占则顺延）。
+- `publicUrl`：手机/外网用的地址，会作为 `--public-url` 传给 dsh（dsh 打印的 token 链接
+  就用它）。地址里的 authority 自动算进放行名单。
+- `trustedHosts`：额外放行的 `host[:port]`，局域网直连（如 `10.0.89.102:3080`）要写进来。
+- 环境变量 `DSH_X_PUBLIC_URL` / `DSH_X_TRUSTED_HOSTS` 优先级高于文件，且**追加**、不覆盖文件内容。
+- 菜单「DSH X → 编辑远程配置…」写一份带说明的空模板并用默认编辑器打开；改完点
+  「重新加载远程配置」重启 dsh 子进程即可生效，不用退 App。没配公网地址时，
+  「复制公网访问链接」置灰。
+- **窗口始终导航到本机 `http://127.0.0.1:<port>/?token=…`**：dsh 广播的是公网地址，
+  但壳会把它改写成同一条路径+查询串的本机地址（`host/auth.rs:localize`）。理由：
+  这台机器上公网域名未必解析得通，而 token 只跟监听器有关；公网链接另存进 `url.txt`
+  供「复制远程访问链接」使用。
+
+门的取舍（细节见 `plugins/dshx-auth-gate/README.md`）：
+
+- **本机窗口也要登录**：门对所有请求生效（含 `127.0.0.1:3280`），桌面 App 窗口同样
+  走一次登录，之后 30 天免登录。想跳过可以在 `lib/index.js` 的 `apply()` 里给
+  `Host` 是本机 authority 的请求放行，但要清楚这正是「本机=已信任」的假设。
+- **没有账号时门是关的**（pass-through）。随 App 分发时装进去就加载，若默认全挡会把
+  用户锁在自己窗口外面；建第一个账号才是启用动作，下次启动生效。
+- cookie 是服务端会话（存 `~/.dsh/auth-gate/state.json`），撤销/改密/降级 TTL 用
+  `dshx-gate` CLI；`scrypt` 参数固定，单次校验 60–100 ms，本身就是限速的一部分。
+- 登录页、`/__gate/*` 路由由插件自己注册；页面侧用 `cordis.patch.yml` 的 client 段接
+  `login-page` 槽位。
+
+---
 
 ---
 
@@ -513,6 +570,9 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 | `DSH_X_EMBED_TEST` / `DSH_X_RESOLVE_TEST` / `DSH_X_BRIDGE_TEST` | — | 自检：装插件 / 解析 dsh 路径 / 页内桥覆盖层，打印后退出 |
 | `DSH_X_TRACE_GUEST` / `DSH_X_GUEST_SMOKE` / `DSH_X_AUTO_PROBE` | 关 | 官网子 WebView 排障 |
 | `DSH_X_AUTOHIDE_SECS` / `DSH_X_AUTOSHOW_SECS` | 空 | 压测用：自动隐藏/唤醒 |
+| `DSH_X_PORT` 优先于 `remote.json` 的 `port` | — | 见 §7.4：固定端口是隧道转发的前提 |
+| `DSH_X_PUBLIC_URL` | 空 | 公网地址（如 `https://d.xfeng.cc`），覆盖 `remote.json` 的 `publicUrl`；等于 dsh 的 `--public-url` |
+| `DSH_X_TRUSTED_HOSTS` | 空 | 追加放行的 authority，逗号分隔（`a.example,b.example:3080`）；等于若干条 `--trusted-host` |
 | `DSH_HOME` | `~/.dsh` | dsh 的 home（壳读会话与 attachments 也走它） |
 
 ### 常用命令

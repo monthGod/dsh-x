@@ -10,5 +10,6 @@ pub mod bridge;
 pub mod config;
 pub mod embed;
 pub mod port;
+pub mod remote;
 pub mod spawn;
 pub mod supervisor;

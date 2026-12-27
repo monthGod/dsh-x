@@ -29,10 +29,11 @@ src/
     config.rs            环境变量 → 运行期配置
     supervisor.rs        启动状态机：探测端口 → 拉起/等待 → 就绪 → 健康检查
     bin.rs               找 dsh 可执行文件（DSH_X_BIN，旧名 DSH_BIN 兼容）
-    auth.rs              解析 token URL、写 url.txt
+    auth.rs              解析 token URL、写 url.txt、把公网链接改写成本机链接
+    remote.rs            remote.json（publicUrl / trustedHosts）读写 + 环境变量覆盖
     spawn.rs             命令行组装与 setsid 拉起
     port.rs              端口探测 + 认领（只认 dsh.pid/dsh.port 记录的 pid 与端口）
-    embed.rs             内置插件：profile 里没装时才从 App 包里装
+    embed.rs             内置 bundle 列表：profile 里没装时才从 App 包里装
   cua/                   CUA 周边（不碰 AppKit 视图）
     helper.rs            helper .app 路径解析 + 状态查询；清理早期 pin 副本
     feed.rs              页面插件送来的会话事件 → CUA 动作/截图一帧（含摘要文案）

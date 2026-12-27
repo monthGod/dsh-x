@@ -106,14 +106,17 @@ pub fn proxy() -> Option<EventLoopProxy<UserEvent>> {
 
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 extern "C" fn on_exit_signal(_sig: libc::c_int) {
-    // 信号处理器里只做 async-signal-safe 的事：kill 进程组
+    // 信号处理器里只做 async-signal-safe 的事：kill 进程组。
+    // 这里**不清** dsh.pid/dsh.port 记录：SIGTERM 只是发出，dsh 还要几秒才退；
+    // 记录是下次启动认领并回收它的唯一凭证，清掉就等于把它变成谁都不认的孤儿
+    // （2026-12-27 端口被旧 dsh 占住的根因）。dsh 真退干净了，记录也不再成立：
+    // `reclaim_our_port` 要求 pid 还活着且在监听该端口，认不回来自然不杀。
     let pgid = supervisor::pgid();
     if pgid > 0 {
         unsafe {
             libc::kill(-pgid, libc::SIGTERM);
         }
     }
-    port::clear_record();
     unsafe { libc::_exit(0) };
 }
 
@@ -407,6 +410,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             shell.base(),
             shell.cfg.bin.clone(),
             shell.cfg.host.clone(),
+            shell.cfg.remote.clone(),
             proxy.clone(),
         );
     }
@@ -626,6 +630,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         shell.base(),
                         shell.cfg.bin.clone(),
                         shell.cfg.host.clone(),
+                        shell.cfg.remote.clone(),
                         proxy.clone(),
                     );
                 }
@@ -663,6 +668,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         shell.base(),
                         shell.cfg.bin.clone(),
                         shell.cfg.host.clone(),
+                        shell.cfg.remote.clone(),
                         proxy.clone(),
                     );
                 }
@@ -906,6 +912,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else if ev.id.0 == menu::COPY_REMOTE_URL {
                         menu::copy_remote_url();
+                    } else if ev.id.0 == menu::COPY_PUBLIC_URL {
+                        menu::copy_public_url();
+                    } else if ev.id.0 == menu::EDIT_REMOTE_CONFIG {
+                        menu::edit_remote_config();
+                    } else if ev.id.0 == menu::RELOAD_REMOTE_CONFIG {
+                        // 配置文件改完不用退 App：重读 → 换掉内存里的配置 →
+                        // 重启 dsh。旧进程拿的是旧的 --public-url，只能换进程。
+                        let remote = crate::host::remote::Remote::load();
+                        eprintln!(
+                            "[DSH X] 重新加载远程配置: publicUrl={:?} trustedHosts={:?}",
+                            remote.public_url, remote.trusted_hosts
+                        );
+                        shell.cfg.remote = remote.clone();
+                        supervisor::stop();
+                        supervisor::start(
+                            shell.cfg.port,
+                            shell.base(),
+                            shell.cfg.bin.clone(),
+                            shell.cfg.host.clone(),
+                            remote,
+                            proxy.clone(),
+                        );
                     } else if ev.id.0 == menu::DEV_TOGGLE {
                         // 勾选项在辅助功能（VoiceOver / AXPress）路径上会被派发两次，
                         // 中间没有间隔；真实点击与键盘回车只来一次。400ms 内的重复
@@ -1113,7 +1141,7 @@ fn begin_activity() {
 /// 否则后注册的会覆盖前者。
 fn install_cleanup_hooks() {
     extern "C" fn at_exit() {
-        supervisor::kill_group();
+        let _ = supervisor::kill_group();
     }
     unsafe {
         libc::atexit(at_exit);

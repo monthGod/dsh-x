@@ -70,12 +70,17 @@ pub fn start(
     base: String,
     bin: Option<String>,
     host: Option<String>,
+    remote: crate::host::remote::Remote,
     proxy: EventLoopProxy<UserEvent>,
 ) {
+    // `stop()` 把 QUITTING 置成了 true；不重置的话，run() 的等待循环第一轮就会
+    // 判定「正在退出」并把刚拉起的 dsh 杀掉——菜单「重新加载远程配置」重启后
+    // App 从此起不来（日志里只有 spawned + stopping 反复出现）。
+    QUITTING.store(false, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("supervisor".into())
         .spawn(move || {
-            if let Err(f) = run(port, &base, bin.as_deref(), host.as_deref(), &proxy) {
+            if let Err(f) = run(port, &base, bin.as_deref(), host.as_deref(), &remote, &proxy) {
                 if !QUITTING.load(Ordering::SeqCst) {
                     // 重试循环每几秒就会再失败一次。同一条错误不重复渲染，
                     // 否则错误页会一直闪。
@@ -107,6 +112,7 @@ fn run(
     base: &str,
     bin: Option<&str>,
     host: Option<&str>,
+    remote: &crate::host::remote::Remote,
     proxy: &EventLoopProxy<UserEvent>,
 ) -> Result<(), Failure> {
     // 同一时刻只允许一次启动尝试：并发的第二个发现端口还没通，会去 spawn
@@ -167,7 +173,7 @@ fn run(
     status(proxy, format!("dsh bin: {}", bin.display()));
 
     // 3. 拉起（独立进程组）
-    let mut child: Child = spawn::spawn_dsh(&bin, port, host)
+    let mut child: Child = spawn::spawn_dsh(&bin, port, host, remote)
         .map_err(|e| Failure::new(Code::SpawnFailed, format!("{}: {e}", bin.display())))?;
     let pid = child.id() as i32;
     PGID.store(pid, Ordering::SeqCst);
@@ -222,9 +228,12 @@ fn run(
         }
         if let Ok(url) = url_rx.recv_timeout(Duration::from_millis(50)) {
             status(proxy, format!("token url: {}", auth::redact(&url)));
-            // 远程访问要用完整 token 链接：落到文件里，菜单「复制远程访问链接」读它
+            // 远程访问要用完整 token 链接：落到文件里，菜单「复制远程访问链接」读它。
+            // 这条是 dsh 广播的地址，配了 --public-url 时是公网地址——正是手机要的。
             auth::save_url(&url);
-            let _ = proxy.send_event(UserEvent::Navigate(url));
+            // 窗口本身始终走本机：公网域名在这台机器上可能压根解析不过去
+            // （分域解析/家里没绕回来），而 token 对地址无关，换 authority 无害。
+            let _ = proxy.send_event(UserEvent::Navigate(auth::localize(&url, base)));
             return Ok(());
         }
         if http_ready.is_none() && auth::probe(base) == auth::Probe::Http {
@@ -290,33 +299,94 @@ fn status(proxy: &EventLoopProxy<UserEvent>, s: String) {
     let _ = proxy.send_event(UserEvent::Status(s));
 }
 
-/// 退出时回收：置 QUITTING 并杀掉进程组
+/// 退出时回收：置 QUITTING、杀进程组，**确认组真的没了**才清 pid/端口记录。
+///
+/// 记录是下次启动唯一的「这是我上次拉起的 dsh」凭证：dsh 优雅退出要几秒，
+/// SIGTERM 之后立刻清记录，一旦它没退干净就再也认不回来（下次启动只能顺延
+/// 端口，孤儿继续占着，2026-12-27 的 3380/3180 就是这样被占住的）。所以
+/// 没确认退出时保留记录，交给下次启动的 `reclaim_our_port`。
 pub fn stop() {
     QUITTING.store(true, Ordering::SeqCst);
-    kill_group();
-    // 正常退出就清掉 pid/端口记录，免得下次启动误判成「遗留进程」
-    port::clear_record();
+    if kill_group() {
+        port::clear_record();
+    } else {
+        eprintln!("[DSH X] dsh 进程组未确认退出，保留 pid/端口记录，下次启动回收");
+    }
 }
 
-/// 只杀进程组，不置 QUITTING——深度休眠用，之后还能再 start
-pub fn kill_group() {
+/// 只杀进程组，不置 QUITTING——深度休眠用，之后还能再 start。
+/// 返回组是否确认消失（SIGKILL 之后还要再等一轮，仍不消失才算失败）。
+pub fn kill_group() -> bool {
     let pgid = PGID.swap(0, Ordering::SeqCst);
     if pgid <= 0 {
-        return;
+        return true;
     }
     eprintln!("[DSH X] stopping dsh pgid={pgid}");
     unsafe {
         libc::kill(-pgid, libc::SIGTERM);
     }
-    let deadline = Instant::now() + KILL_GRACE;
-    while Instant::now() < deadline {
-        if unsafe { libc::kill(-pgid, 0) } != 0 {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    if wait_group_gone(pgid) {
+        return true;
     }
     eprintln!("[DSH X] SIGTERM 超时，SIGKILL pgid={pgid}");
     unsafe {
         libc::kill(-pgid, libc::SIGKILL);
+    }
+    wait_group_gone(pgid)
+}
+
+/// 等到进程组里没有活进程，或超过 KILL_GRACE。
+///
+/// 不能只看 `kill(-pgid, 0)`：已经退出但还没被父进程收尸的僵尸也是「存在」，
+/// 会让这里永远等不到；用 `ps -g` 列出组内成员，全都成了 `Z` 就算退出。
+fn wait_group_gone(pgid: i32) -> bool {
+    let deadline = Instant::now() + KILL_GRACE;
+    loop {
+        if group_gone(pgid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn group_gone(pgid: i32) -> bool {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-g", &pgid.to_string()])
+        .output()
+    else {
+        // ps 不可用时退回只看信号：至少不能把「还活着」误判成「已退出」
+        return unsafe { libc::kill(-pgid, 0) } != 0;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .all(|stat| stat.starts_with('Z'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// 「确认退出」的判定：活着的组不能判死；杀掉后即使还没收尸（僵尸）也要判死，
+    /// 否则 `stop()` 会永久保留记录、`reclaim_our_port` 永远等不到端口释放。
+    #[test]
+    fn group_gone_distinguishes_live_from_zombie() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("sleep");
+        let pgid = child.id() as i32;
+        assert!(!group_gone(pgid), "活着的进程组不能判为已退出");
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+        assert!(wait_group_gone(pgid), "SIGKILL 后应判为已退出");
+        let _ = child.wait();
     }
 }

@@ -15,11 +15,15 @@ thread_local! {
     static DEV_ITEMS: RefCell<Option<(CheckMenuItem, MenuItem)>> = const { RefCell::new(None) };
     /// 「复制远程访问链接」：失败时临时置灰并改写标题，几秒后恢复。
     static COPY_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
+    /// 「复制公网访问链接」：同样要能临时置灰（还没配公网地址时）。
+    static COPY_PUBLIC_ITEM: RefCell<Option<MenuItem>> = const { RefCell::new(None) };
 }
 
 /// 正常标题 / 不可用时的标题（失败反馈靠它，几秒后恢复）
 const COPY_TITLE: &str = "复制远程访问链接";
 const COPY_UNAVAILABLE: &str = "复制远程访问链接（当前不可用）";
+const COPY_PUBLIC_TITLE: &str = "复制公网访问链接";
+const COPY_PUBLIC_UNAVAILABLE: &str = "复制公网访问链接（未配置）";
 
 /// 建菜单并挂到 NSApp，返回值的生命周期要活到进程结束
 pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
@@ -58,6 +62,11 @@ pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
     let tools = Submenu::new("工具", true);
     let copy_url = MenuItem::with_id(COPY_REMOTE_URL, COPY_TITLE, true, None);
     COPY_ITEM.with(|c| *c.borrow_mut() = Some(copy_url.clone()));
+    // 手机在外面用的是公网地址，和上面那条（本机带 token 的链接）不是一回事
+    let copy_public = MenuItem::with_id(COPY_PUBLIC_URL, COPY_PUBLIC_TITLE, true, None);
+    COPY_PUBLIC_ITEM.with(|c| *c.borrow_mut() = Some(copy_public.clone()));
+    let edit_remote = MenuItem::with_id(EDIT_REMOTE_CONFIG, EDIT_REMOTE_TITLE, true, None);
+    let reload_remote = MenuItem::with_id(RELOAD_REMOTE_CONFIG, RELOAD_REMOTE_TITLE, true, None);
 
     // 开发者功能：默认关闭（inspector 会常驻对象，和「低内存」目标冲突），
     // 勾选后立刻对宿主页和现存 guest 生效，不用重启。
@@ -76,6 +85,9 @@ pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
 
     tools.append_items(&[
         &copy_url,
+        &copy_public,
+        &edit_remote,
+        &reload_remote,
         &PredefinedMenuItem::separator(),
         &dev_toggle,
         &dev_inspect,
@@ -99,6 +111,15 @@ pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
 
 /// 工具菜单里「复制远程访问链接」的 item id
 pub const COPY_REMOTE_URL: &str = "copy-remote-url";
+/// 「复制公网访问链接」：配置文件里的 publicUrl
+pub const COPY_PUBLIC_URL: &str = "copy-public-url";
+/// 「编辑远程配置…」：打开 remote.json（没有就写一份空模板）
+pub const EDIT_REMOTE_CONFIG: &str = "edit-remote-config";
+/// 「重新加载远程配置」：重读文件并重启 dsh，让新的 publicUrl 生效
+pub const RELOAD_REMOTE_CONFIG: &str = "reload-remote-config";
+
+const EDIT_REMOTE_TITLE: &str = "编辑远程配置…";
+const RELOAD_REMOTE_TITLE: &str = "重新加载远程配置";
 
 /// 勾选/取消「开发者功能」
 pub const DEV_TOGGLE: &str = "dev-toggle";
@@ -123,20 +144,51 @@ pub fn set_dev_checked(on: bool) {
 pub fn copy_remote_url() {
     match crate::host::auth::saved_url() {
         Some(url) => {
-            let mut c = std::process::Command::new("pbcopy")
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .ok();
-            if let Some(ref mut child) = c {
-                use std::io::Write;
-                let _ = child.stdin.as_mut().map(|w| w.write_all(url.as_bytes()));
-            }
+            copy_to_clipboard(&url);
             eprintln!("[DSH X] 已复制远程访问链接");
         }
         None => {
             eprintln!("[DSH X] 还没有链接可复制（dsh 未起来？）");
-            mark_copy_unavailable();
+            flash_unavailable(&COPY_ITEM, COPY_UNAVAILABLE);
         }
+    }
+}
+
+/// 复制公网访问链接（配置文件里的 `publicUrl`）。
+///
+/// 手机在蜂窝网络下用的是这条；本机那条带 token 的链接对它没用——token 每次
+/// 启动都换，而且回环地址在手机上是「手机自己」。
+pub fn copy_public_url() {
+    match crate::host::remote::Remote::load().public_url {
+        Some(url) => {
+            copy_to_clipboard(&url);
+            eprintln!("[DSH X] 已复制公网访问链接 {url}");
+        }
+        None => {
+            eprintln!("[DSH X] 还没配置 publicUrl（工具 → 编辑远程配置…）");
+            flash_unavailable(&COPY_PUBLIC_ITEM, COPY_PUBLIC_UNAVAILABLE);
+        }
+    }
+}
+
+/// 打开远程配置：没有就写一份带说明的空模板，再用默认编辑器打开
+pub fn edit_remote_config() {
+    let path = crate::host::remote::Remote::ensure_file();
+    match std::process::Command::new("open").arg("-e").arg(&path).spawn() {
+        Ok(_) => eprintln!("[DSH X] 打开远程配置 {}", path.display()),
+        Err(e) => eprintln!("[DSH X] 打不开编辑器（配置文件在 {}）: {e}", path.display()),
+    }
+}
+
+/// 把文本塞进剪贴板
+fn copy_to_clipboard(text: &str) {
+    let mut child = std::process::Command::new("pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .ok();
+    if let Some(ref mut c) = child {
+        use std::io::Write;
+        let _ = c.stdin.as_mut().map(|w| w.write_all(text.as_bytes()));
     }
 }
 
@@ -145,14 +197,14 @@ pub fn copy_remote_url() {
 /// 不用 NSAlert：这里只是一次「点了没成功」，弹窗要用户再点一下才能消掉，
 /// 比菜单项自己说明更打断。恢复由主循环的 `UserEvent::CopyUrlRestore` 做，
 /// 不在这里 sleep 阻塞 UI 线程。
-fn mark_copy_unavailable() {
-    let item = COPY_ITEM.with(|c| c.borrow().clone());
+fn flash_unavailable(slot: &'static std::thread::LocalKey<RefCell<Option<MenuItem>>>, title: &'static str) {
+    let item = slot.with(|c| c.borrow().clone());
     let Some(item) = item else {
         return;
     };
-    item.set_text(COPY_UNAVAILABLE);
+    item.set_text(title);
     item.set_enabled(false);
-    eprintln!("[DSH X] 复制链接菜单项置灰（3s 后恢复）");
+    eprintln!("[DSH X] 菜单项置灰（3s 后恢复）");
     objc2_app_kit::NSBeep();
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -168,7 +220,13 @@ pub fn restore_copy_item() {
         if let Some(item) = c.borrow().as_ref() {
             item.set_text(COPY_TITLE);
             item.set_enabled(true);
-            eprintln!("[DSH X] 复制链接菜单项已恢复");
         }
     });
+    COPY_PUBLIC_ITEM.with(|c| {
+        if let Some(item) = c.borrow().as_ref() {
+            item.set_text(COPY_PUBLIC_TITLE);
+            item.set_enabled(true);
+        }
+    });
+    eprintln!("[DSH X] 复制链接菜单项已恢复");
 }

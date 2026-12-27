@@ -13,6 +13,8 @@ pub struct Config {
     /// 绑定地址（DSH_X_HOST）：要给局域网/远程访问就填本机网卡的具体 IP。
     /// dsh 拒绝通配地址，0.0.0.0 无效，必须是 192.168.x.x 这类字面量。
     pub host: Option<String>,
+    /// 远程访问配置：公网地址 + 受信 authority（见 remote.rs）
+    pub remote: crate::host::remote::Remote,
     /// 显式指定的 dsh 可执行文件（DSH_X_BIN）
     pub bin: Option<String>,
     /// 隐藏后多久卸载页面（秒）
@@ -38,12 +40,19 @@ impl Config {
         // 端口策略：默认 3380（避开 `dsh web` 常用的 3000/3080/3180，
         // 也方便固定端口做隧道转发）。被占就顺序往上找，最后退回系统临时端口。
         // DSH_X_PORT 可以强制指定。
-        let preferred = crate::support::env::num::<u16>("DSH_X_PORT").unwrap_or(3380);
+        // 端口优先级：DSH_X_PORT > remote.json 的 port > 3380。
+        // 固定端口是隧道转发的前提——frpc 那边写死了「域名 → 本机某端口」，
+        // 每次启动换端口会让公网地址时通时不通。
+        let remote = crate::host::remote::Remote::load();
+        let preferred = crate::support::env::num::<u16>("DSH_X_PORT")
+            .or(remote.port)
+            .unwrap_or(3380);
         let port = crate::host::port::pick_port(preferred);
         Self {
             port,
             preferred_port: preferred,
             host: crate::support::env::opt("DSH_X_HOST"),
+            remote,
             bin: crate::host::bin::explicit_bin(),
             // 界面关掉 1 分钟后进入"非活跃"：页面进程结束，dsh 照跑，远程照通。
             // 设 0 = 关掉即进入；想更保守就调大。

@@ -119,6 +119,23 @@ pub fn extract_token_url(line: &str) -> Option<String> {
     }
 }
 
+/// 把 dsh 广播的访问链接改写到本机 base，保留路径与查询串。
+///
+/// 配了 `--public-url` 之后 dsh 打印的是公网地址；这台机器上那个域名未必解析
+/// 得通（家里不走 NAT 回流），而 token 只跟监听器有关、跟 authority 无关，
+/// 所以窗口直接用 `base` 打开同一条链接。
+pub fn localize(url: &str, base: &str) -> String {
+    let rest = match url.find("://") {
+        Some(i) => &url[i + 3..],
+        None => url,
+    };
+    let tail = match rest.find(['/', '?', '#']) {
+        Some(i) => &rest[i..],
+        None => "/",
+    };
+    format!("{}{}", base.trim_end_matches('/'), tail)
+}
+
 /// 日志里不要把 token 打全
 pub fn redact(url: &str) -> String {
     match url.split_once("token=") {
@@ -182,5 +199,22 @@ mod tests {
             assert_eq!(needs_auth(&base), auth, "code={code}");
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn localize_keeps_path_and_token() {
+        assert_eq!(
+            localize("https://d.xfeng.cc/?token=abc", "http://127.0.0.1:3380"),
+            "http://127.0.0.1:3380/?token=abc"
+        );
+        assert_eq!(
+            localize("https://d.xfeng.cc/ui/?token=abc&x=1", "http://127.0.0.1:3380/"),
+            "http://127.0.0.1:3380/ui/?token=abc&x=1"
+        );
+        // 已经在本机：原样（只补一个 /）
+        assert_eq!(
+            localize("http://127.0.0.1:3380", "http://127.0.0.1:3380"),
+            "http://127.0.0.1:3380/"
+        );
     }
 }

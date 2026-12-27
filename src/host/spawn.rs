@@ -12,7 +12,12 @@ use std::process::{Child, Command, Stdio};
 /// 拉起 `dsh web --no-open --port P`，独立进程组（setsid），stdout/stderr 都接管。
 ///
 /// 独立进程组的唯一目的：退出时 `kill(-pgid)` 能把 dsh 的孙进程（Node worker）一起回收。
-pub fn spawn_dsh(bin: &PathBuf, port: u16, host: Option<&str>) -> std::io::Result<Child> {
+pub fn spawn_dsh(
+    bin: &PathBuf,
+    port: u16,
+    host: Option<&str>,
+    remote: &crate::host::remote::Remote,
+) -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
 
     let mut cmd = Command::new(bin);
@@ -30,14 +35,7 @@ pub fn spawn_dsh(bin: &PathBuf, port: u16, host: Option<&str>) -> std::io::Resul
     // 而 dsh 是 `#!/usr/bin/env node` 的脚本：找不到 node 就 exit 127，
     // 表现就是「双击 App 起不来，终端里跑却正常」。
     cmd.env("PATH", child_path(bin));
-    // 远程访问：dsh 只接受具体网卡地址，通配地址会被拒绝；
-    // 绑了非回环地址还要把它放进 browser-trust 白名单，否则 /api 会被拦。
-    if let Some(h) = host {
-        cmd.args(["--host", h]);
-        if h != "127.0.0.1" && h != "localhost" && h != "::1" {
-            cmd.args(["--trusted-host", &format!("{h}:{port}")]);
-        }
-    }
+    cmd.args(remote_args(port, host, remote));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -50,6 +48,53 @@ pub fn spawn_dsh(bin: &PathBuf, port: u16, host: Option<&str>) -> std::io::Resul
         });
     }
     cmd.spawn()
+}
+
+/// 远程访问相关参数（`--host` / `--public-url` / `--trusted-host`）。
+///
+/// 三个开关对应三件不同的事，缺一个就有一半人打不开：
+/// - `--host`：监听哪张网卡。dsh 只接受具体地址，通配地址在加载期就被拒绝。
+/// - `--public-url`：launch 链接里写哪个主机名。不传时 dsh 广播回环地址，
+///   手机点开必然连到自己身上。
+/// - `--trusted-host`：`/api` 的 browser-trust 围栏放行哪些 authority。
+///   绑了非回环地址时，那个 `ip:port` 自动进去；公网/反代地址由配置文件给。
+pub fn remote_args(
+    port: u16,
+    host: Option<&str>,
+    remote: &crate::host::remote::Remote,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if let Some(h) = host {
+        args.push("--host".into());
+        args.push(h.to_string());
+        if !is_loopback(h) {
+            push_trusted(&mut args, &format!("{h}:{port}"));
+        }
+    }
+    if let Some(url) = &remote.public_url {
+        args.push("--public-url".into());
+        args.push(url.clone());
+    }
+    for authority in &remote.trusted_hosts {
+        push_trusted(&mut args, authority);
+    }
+    args
+}
+
+/// 追加一条 `--trusted-host`，同一条不重复加（dsh 接受重复，但命令行会很脏）
+fn push_trusted(args: &mut Vec<String>, authority: &str) {
+    let already = args
+        .windows(2)
+        .any(|w| w[0] == "--trusted-host" && w[1] == authority);
+    if !already {
+        args.push("--trusted-host".into());
+        args.push(authority.to_string());
+    }
+}
+
+/// 回环地址不需要进白名单（dsh 自己就认）
+fn is_loopback(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 /// 给 dsh 子进程准备一份「能在 GUI 启动环境里找到 node」的 PATH。
@@ -100,4 +145,56 @@ fn child_path(bin: &PathBuf) -> std::ffi::OsString {
         .filter(|d| d.is_dir() && seen.insert(d.clone()))
         .collect();
     std::env::join_paths(kept).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remote_args;
+    use crate::host::remote::Remote;
+
+    #[test]
+    fn loopback_needs_no_extra_switches() {
+        let args = remote_args(3380, None, &Remote::default());
+        assert!(args.is_empty(), "没配远程访问时不能凭空加参数: {args:?}");
+        let local = remote_args(3380, Some("127.0.0.1"), &Remote::default());
+        assert_eq!(local, vec!["--host", "127.0.0.1"]);
+    }
+
+    #[test]
+    fn lan_address_is_trusted_without_being_asked() {
+        let args = remote_args(3380, Some("192.168.1.5"), &Remote::default());
+        assert_eq!(
+            args,
+            vec![
+                "--host",
+                "192.168.1.5",
+                "--trusted-host",
+                "192.168.1.5:3380"
+            ]
+        );
+    }
+
+    #[test]
+    fn public_url_carries_its_own_authority() {
+        let remote = Remote {
+            port: None,
+            public_url: Some("https://d.xfeng.cc".into()),
+            trusted_hosts: vec!["d.xfeng.cc".into(), "192.168.1.5:3380".into()],
+        };
+        let args = remote_args(3380, Some("192.168.1.5"), &remote);
+        assert_eq!(
+            args,
+            vec![
+                "--host",
+                "192.168.1.5",
+                "--trusted-host",
+                "192.168.1.5:3380",
+                "--public-url",
+                "https://d.xfeng.cc",
+                "--trusted-host",
+                "d.xfeng.cc",
+            ],
+            "同一 authority 不重复，顺序是 host → public-url → 其余白名单"
+        );
+    }
 }

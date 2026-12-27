@@ -146,6 +146,22 @@ else
   echo "==> 跳过内置插件"
 fi
 
+# ---------------------------------------------------------------- 账号密码门
+# 同样是 bundle（要走 profile 安装，不能靠 --patch 指目录）。装进去不等于启用：
+# 没有账号时插件自己直通，所以不会把人锁在自己窗口外面。
+GATE_SRC="$ROOT/plugins/dshx-auth-gate"
+if [ "$EMBED" = 1 ] && [ -f "$GATE_SRC/package.json" ]; then
+  GATE_DEST="$APP/Contents/Resources/embed/dshx-auth-gate"
+  echo "==> 内置插件 dshx-auth-gate"
+  mkdir -p "$GATE_DEST"
+  cp -R "$GATE_SRC/lib" "$GATE_SRC/bin" "$GATE_DEST/"
+  cp "$GATE_SRC/cordis.patch.yml" "$GATE_SRC/package.json" "$GATE_DEST/"
+  if [ -f "$GATE_SRC/README.md" ]; then cp "$GATE_SRC/README.md" "$GATE_DEST/"; fi
+  echo "    插件体积: $(du -sh "$GATE_DEST" | cut -f1)"
+else
+  echo "==> 跳过内置插件 dshx-auth-gate"
+fi
+
 # ---------------------------------------------------------------- 页内桥插件
 # 壳启动时把它们写进 dsh --patch 的覆盖层。bridge.rs 按
 # Contents/Resources/embed/<名>/index.js 找，缺一个就跳过那个插件（见

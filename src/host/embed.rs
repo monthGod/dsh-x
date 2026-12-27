@@ -1,4 +1,9 @@
-//! 内置插件：让 .app 自带 dsh-deepseek-chat，不依赖用户先 `dsh plugin install`。
+//! 内置插件：让 .app 自带若干 bundle，不依赖用户先 `dsh plugin install`。
+//!
+//! 现在带两个：
+//! - `dsh-deepseek-chat`：fork 的聊天页插件，装了就影响界面。
+//! - `dshx-auth-gate`：账号密码门。装进去**不等于**启用——没有账号时它自己
+//!   直通（见插件 README），所以不会把用户锁在自己的窗口外面。
 //!
 //! 包里的这份是**权威副本**（fork）。判断"要不要动手"靠内容指纹，不靠版本号：
 //! 插件的版本线还被它自己的 check-compatibility 约束着，不能随手 bump，所以
@@ -16,27 +21,40 @@
 
 use std::path::{Path, PathBuf};
 
+/// 随 App 分发的内置 bundle（包内 `Resources/embed/<名>`，源码树 `plugins/<名>`）
+pub const BUNDLES: &[&str] = &["dsh-deepseek-chat", "dshx-auth-gate"];
+
 /// 标记文件：只有 App 装进去的副本才有，用来认出"这份是我们放的"。
 const MARKER: &str = ".dshx-embed.json";
 
 /// app 包内的内置插件目录：`Contents/Resources/embed/dsh-deepseek-chat`
-pub fn embed_dir() -> Option<PathBuf> {
+pub fn embed_dir(name: &str) -> Option<PathBuf> {
     // 自检用：直接指到源码树里的插件目录（测试时不必先打包）
-    if let Some(d) = std::env::var_os("DSH_X_EMBED_DIR") {
-        let dir = PathBuf::from(d);
-        if dir.join("package.json").is_file() {
-            return Some(dir);
+    if name == BUNDLES[0] {
+        if let Some(d) = std::env::var_os("DSH_X_EMBED_DIR") {
+            let dir = PathBuf::from(d);
+            if dir.join("package.json").is_file() {
+                return Some(dir);
+            }
         }
     }
-    let exe = std::env::current_exe().ok()?;
     // …/DSH X.app/Contents/MacOS/DSH X → …/DSH X.app/Contents/Resources/embed
-    let contents = exe.parent()?.parent()?;
-    let dir = contents.join("Resources/embed/dsh-deepseek-chat");
-    if dir.join("package.json").is_file() {
-        Some(dir)
-    } else {
-        None
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe
+            .parent()
+            .and_then(Path::parent)
+            .map(|c| c.join("Resources/embed").join(name))
+        {
+            if dir.join("package.json").is_file() {
+                return Some(dir);
+            }
+        }
     }
+    // 源码树（`cargo run`）：没有打包也能装，省得每次手动拷
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("plugins")
+        .join(name);
+    src.join("package.json").is_file().then_some(src)
 }
 
 /// `$DSH_HOME` → 默认 `~/.dsh`
@@ -51,9 +69,11 @@ fn dsh_home() -> PathBuf {
 }
 
 /// profile 里是否已经装了这个 bundle（看 node_modules 里的实体）
-pub fn installed(profile_dir: &Path) -> bool {
+pub fn installed(profile_dir: &Path, name: &str) -> bool {
     profile_dir
-        .join("node_modules/dsh-deepseek-chat/package.json")
+        .join("node_modules")
+        .join(name)
+        .join("package.json")
         .is_file()
 }
 
@@ -61,14 +81,14 @@ pub fn installed(profile_dir: &Path) -> bool {
 ///
 /// 不调 pnpm：直接落盘到 node_modules。插件自带的 `node_modules/zod`
 /// 一起搬过去，Node 从插件目录往上找就能命中，不需要 profile 顶层有 zod。
-pub fn ensure_plugin(profile_dir: &Path) -> Result<bool, String> {
-    let Some(src) = embed_dir() else {
-        return Err("app 包里没有内置插件".into());
+pub fn ensure_plugin(profile_dir: &Path, name: &str) -> Result<bool, String> {
+    let Some(src) = embed_dir(name) else {
+        return Err(format!("app 包里没有内置插件 {name}"));
     };
 
-    let dest = profile_dir.join("node_modules/dsh-deepseek-chat");
+    let dest = profile_dir.join("node_modules").join(name);
 
-    if installed(profile_dir) {
+    if installed(profile_dir, name) {
         let want = fingerprint(&src).ok_or("算不出内置插件指纹")?;
         match read_marker(&dest).as_deref() {
             // 同一份内容：不重复装（重复加载会得到两个插件实例）
@@ -91,7 +111,9 @@ pub fn ensure_plugin(profile_dir: &Path) -> Result<bool, String> {
     }
 
     // 先整份拷到暂存目录，再整体换上去：中途失败不会留下"半个插件"
-    let staging = profile_dir.join("node_modules/.dshx-staging-dsh-deepseek-chat");
+    let staging = profile_dir
+        .join("node_modules")
+        .join(format!(".dshx-staging-{name}"));
     if staging.exists() {
         std::fs::remove_dir_all(&staging)
             .map_err(|e| format!("清理暂存 {}: {e}", staging.display()))?;
@@ -106,7 +128,9 @@ pub fn ensure_plugin(profile_dir: &Path) -> Result<bool, String> {
     .map_err(|e| format!("写标记 {}: {e}", staging.display()))?;
 
     // 旧目录整体挪开再删，避免"删到一半"留下残缺副本
-    let retired = profile_dir.join("node_modules/.dshx-retired-dsh-deepseek-chat");
+    let retired = profile_dir
+        .join("node_modules")
+        .join(format!(".dshx-retired-{name}"));
     if retired.exists() {
         let _ = std::fs::remove_dir_all(&retired);
     }
@@ -124,7 +148,7 @@ pub fn ensure_plugin(profile_dir: &Path) -> Result<bool, String> {
     let _ = std::fs::remove_dir_all(&retired);
 
     // 光有文件不会加载：还要进 profile 的 bundles 列表
-    if let Err(e) = register_bundle(profile_dir) {
+    if let Err(e) = register_bundle(profile_dir, name) {
         // 注册失败只在新装时撤掉（替换的情况原副本已被覆盖，撤掉反而更糟）
         if !had_old {
             let _ = std::fs::remove_dir_all(&dest);
@@ -170,30 +194,67 @@ fn version_gt(a: &str, b: &str) -> bool {
     false
 }
 
-/// 内置插件的内容指纹：版本 + 真正会被加载的那几个文件的字节。
+/// 内置插件的内容指纹：**整个包**（除 `node_modules`）的路径 + 字节。
 ///
 /// 用内容而不是版本号，是因为插件的版本线受它自己的 check-compatibility 约束，
 /// fork 改动不能随手 bump。重新构建后指纹变化，profile 里的旧副本因此被替换。
+///
+/// 早先只哈希 `package.json`、`cordis.patch.yml`、`lib/index.js`、`lib/client.js`
+/// 四个文件：门插件新增的 `lib/remote.js`（移动端注入）和 `lib/vendor/mobile.js`
+/// 因此不进指纹，升级后 profile 永远是旧副本，改动在真机上根本不生效。所以
+/// 现在递归走整棵树；`node_modules` 是安装时拷过去的依赖、`bin` 里的脚本可执行
+/// 位也不影响加载，跳过它们让每次启动只读几百 KB。
 fn fingerprint(dir: &Path) -> Option<String> {
     use std::hash::{Hash, Hasher};
+    let manifest = std::fs::read(dir.join("package.json")).ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for rel in ["package.json", "cordis.patch.yml", "lib/index.js", "lib/client.js"] {
-        let path = dir.join(rel);
-        let bytes = std::fs::read(&path).ok()?;
+    manifest.hash(&mut hasher);
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    collect_files(dir, dir, &mut files);
+    // 目录遍历顺序由文件系统决定，排序后才与平台无关。
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, bytes) in files {
         rel.hash(&mut hasher);
         bytes.hash(&mut hasher);
     }
     Some(format!("{:016x}", hasher.finish()))
 }
 
-/// 把 `dsh-deepseek-chat` 写进 profile package.json 的 dependencies + bundles。
-fn register_bundle(profile_dir: &Path) -> Result<(), String> {
+/// 收集 `root` 下会被加载的文件（相对路径 + 字节），跳过依赖与安装标记。
+/// @param root - 插件包根目录。
+/// @param at - 当前遍历目录。
+/// @param out - 累计结果。
+fn collect_files(root: &Path, at: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = std::fs::read_dir(at) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if matches!(name.as_str(), "node_modules" | ".git" | ".dshx-embed.json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_files(root, &path, out);
+        } else if meta.is_file() {
+            if let (Ok(rel), Ok(bytes)) = (path.strip_prefix(root), std::fs::read(&path)) {
+                out.push((rel.to_string_lossy().replace('\\', "/"), bytes));
+            }
+        }
+    }
+}
+
+/// 把某个内置 bundle 写进 profile package.json 的 dependencies + bundles。
+fn register_bundle(profile_dir: &Path, name: &str) -> Result<(), String> {
     let path = profile_dir.join("package.json");
     let text = std::fs::read_to_string(&path).map_err(|e| format!("读 {}: {e}", path.display()))?;
     let mut root: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("解析 {}: {e}", path.display()))?;
 
-    let version = bundle_version();
+    let version = bundle_version(name);
     let Some(obj) = root.as_object_mut() else {
         return Err("package.json 不是对象".into());
     };
@@ -203,7 +264,7 @@ fn register_bundle(profile_dir: &Path) -> Result<(), String> {
         .entry("dependencies")
         .or_insert_with(|| serde_json::json!({}));
     if let Some(deps) = deps.as_object_mut() {
-        deps.entry("dsh-deepseek-chat")
+        deps.entry(name)
             .or_insert_with(|| serde_json::Value::String(version.clone()));
     }
 
@@ -222,8 +283,8 @@ fn register_bundle(profile_dir: &Path) -> Result<(), String> {
     let Some(arr) = bundles.as_array_mut() else {
         return Err("bundles 不是数组".into());
     };
-    if !arr.iter().any(|v| v.as_str() == Some("dsh-deepseek-chat")) {
-        arr.push(serde_json::Value::String("dsh-deepseek-chat".into()));
+    if !arr.iter().any(|v| v.as_str() == Some(name)) {
+        arr.push(serde_json::Value::String(name.into()));
     }
 
     let out = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化: {e}"))?;
@@ -235,8 +296,8 @@ fn register_bundle(profile_dir: &Path) -> Result<(), String> {
 }
 
 /// 内置插件的版本号，用来自证"这是 App 带的那份"
-fn bundle_version() -> String {
-    embed_dir()
+fn bundle_version(name: &str) -> String {
+    embed_dir(name)
         .and_then(|d| std::fs::read_to_string(d.join("package.json")).ok())
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from))
@@ -265,36 +326,43 @@ fn copy_tree(src: &Path, dest: &Path) -> std::io::Result<()> {
 /// 不启动窗口、不拉 dsh，专门用来验证"装进 profile"这条路径。
 pub fn run_self_test(target: &str) -> ! {
     let dir = PathBuf::from(target);
-    let embed = embed_dir();
-    println!("[embed-test] embed dir = {embed:?}");
-    println!("[embed-test] profile   = {}", dir.display());
-    println!("[embed-test] 已安装?   = {}", installed(&dir));
-    match ensure_plugin(&dir) {
-        Ok(true) => println!("[embed-test] 结果: 本次已安装"),
-        Ok(false) => println!("[embed-test] 结果: 已存在，跳过"),
-        Err(e) => {
-            println!("[embed-test] 结果: 失败 {e}");
-            std::process::exit(1);
+    let mut failed = false;
+    for name in BUNDLES {
+        let embed = embed_dir(name);
+        println!("[embed-test] {name}: embed dir = {embed:?}");
+        println!("[embed-test] {name}: 已安装? = {}", installed(&dir, name));
+        match ensure_plugin(&dir, name) {
+            Ok(true) => println!("[embed-test] {name}: 本次已安装"),
+            Ok(false) => println!("[embed-test] {name}: 已存在，跳过"),
+            Err(e) => {
+                println!("[embed-test] {name}: 失败 {e}");
+                failed = true;
+            }
         }
+        println!("[embed-test] {name}: 现在已安装? = {}", installed(&dir, name));
     }
-    println!("[embed-test] 现在已安装? = {}", installed(&dir));
-    std::process::exit(0);
+    println!("[embed-test] profile = {}", dir.display());
+    std::process::exit(if failed { 1 } else { 0 });
 }
 
 /// 启动时调用：装完 / 已装 / 失败都只打一行日志，不影响后续启动。
 /// 注意首次安装是**主线程同步复制**（窗口已建、事件循环未转），复制期间会短暂
 /// 阻塞；只发生在升级换插件版本那次。返回给 `supervisor` 用的 profile 名（当前固定 web）。
 pub fn prepare(profile: &str) -> Option<String> {
-    if embed_dir().is_none() {
-        return None;
-    }
     let dir = dsh_home().join("profiles").join(profile);
     if !dir.is_dir() {
         return Some(format!("profile 目录不存在，跳过内置插件: {}", dir.display()));
     }
-    match ensure_plugin(&dir) {
-        Ok(true) => Some(format!("已把内置插件装进 {}", dir.display())),
-        Ok(false) => None,
-        Err(e) => Some(format!("内置插件安装失败（不影响启动）: {e}")),
+    let mut notes: Vec<String> = Vec::new();
+    for name in BUNDLES {
+        if embed_dir(name).is_none() {
+            continue;
+        }
+        match ensure_plugin(&dir, name) {
+            Ok(true) => notes.push(format!("已把内置插件 {name} 装进 {}", dir.display())),
+            Ok(false) => {}
+            Err(e) => notes.push(format!("内置插件 {name} 安装失败（不影响启动）: {e}")),
+        }
     }
+    (!notes.is_empty()).then(|| notes.join("; "))
 }

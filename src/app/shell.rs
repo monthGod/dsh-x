@@ -305,6 +305,7 @@ impl App {
                 self.base(),
                 self.cfg.bin.clone(),
                 self.cfg.host.clone(),
+                self.cfg.remote.clone(),
                 proxy.clone(),
             );
             return;
