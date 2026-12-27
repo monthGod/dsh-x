@@ -254,7 +254,7 @@ fn shorten_path(path: &std::path::Path) -> String {
 fn open_settings_ui(shell: &mut App, payload_json: &str) {
     let script = format!(
         "window.__dshxRemoteSettings&&window.__dshxRemoteSettings.open({})",
-        crate::support::js::js_str(payload_json)
+        crate::support::js::js_json(payload_json)
     );
     if let Err(e) = shell.webview.evaluate_script(&script) {
         eprintln!("[DSH X] 打开远程配置弹层失败: {e}");
@@ -266,7 +266,7 @@ fn open_settings_ui(shell: &mut App, payload_json: &str) {
 fn reply_settings(shell: &mut App, result_json: &str) {
     let script = format!(
         "window.__dshxRemoteSettings&&window.__dshxRemoteSettings.result({})",
-        crate::support::js::js_str(result_json)
+        crate::support::js::js_json(result_json)
     );
     let _ = shell.webview.evaluate_script(&script);
 }
