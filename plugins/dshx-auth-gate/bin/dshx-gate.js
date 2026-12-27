@@ -4,7 +4,6 @@
  * revoke sessions. Reads the same state directory the plugin uses.
  */
 import { readFileSync } from 'node:fs';
-import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { GateStore, resolveDataDir } from '../lib/store.js';
 import { hashPassword } from '../lib/crypto.js';

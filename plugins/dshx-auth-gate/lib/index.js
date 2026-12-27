@@ -93,13 +93,31 @@ function effectivePublicUrl(gate) {
 }
 
 /**
- * Whether our own cookie should carry Secure.
+ * Whether this very request reached us over TLS.
+ *
+ * `auto` used to consult only the published address, which broke the login page
+ * on every plain-HTTP entry: a `Secure` cookie is dropped by the browser when
+ * the page itself was loaded over http, so the CSRF cookie never came back and
+ * every submit looked forged. The question "should this cookie carry Secure"
+ * is a property of the connection that is carrying it, not of the address the
+ * operator advertises.
  * @param gate - gate instance.
- * @returns true when the browser reaches us over TLS.
+ * @param req - HTTP request, or undefined when no request is in hand.
+ * @returns true when the browser reached us over TLS.
  */
-function secureCookies(gate) {
+function secureCookies(gate, req) {
   if (gate.settings.cookieSecure === 'always') return true;
   if (gate.settings.cookieSecure === 'never') return false;
+  if (req) {
+    if (gate.settings.trustProxy) {
+      const forwarded = String(req.headers['x-forwarded-proto'] ?? '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+      if (forwarded) return forwarded === 'https';
+    }
+    if (req.socket?.encrypted) return true;
+  }
   let protocol;
   try {
     protocol = gate.ctx.webServer?.protocol;
@@ -107,9 +125,9 @@ function secureCookies(gate) {
     protocol = undefined;
   }
   if (protocol === 'https:') return true;
-  // Behind a TLS-terminating proxy the listener speaks plain HTTP, so the only
-  // evidence of https is the address the host publishes.
-  return /^https:\/\//i.test(effectivePublicUrl(gate));
+  // No request in hand (status readouts, startup log): fall back to the address
+  // the host publishes, which is all that is known at that point.
+  return req ? false : /^https:\/\//i.test(effectivePublicUrl(gate));
 }
 
 /**
@@ -254,13 +272,13 @@ function authenticate(gate, req) {
  * @param res - HTTP response.
  * @param session - session id, user and expiry.
  */
-function writeSessionCookie(gate, res, session) {
+function writeSessionCookie(gate, res, session, req) {
   const value = seal(gate.key, { sid: session.id, u: session.user, iat: session.issuedAt, exp: session.exp });
   appendCookie(
     res,
     serializeCookie(gate.settings.cookieName, value, {
       maxAgeSeconds: Math.floor((session.exp - Date.now()) / 1000),
-      secure: secureCookies(gate),
+      secure: secureCookies(gate, req),
       sameSite: 'Lax',
     }),
   );
@@ -272,7 +290,7 @@ function writeSessionCookie(gate, res, session) {
  * @param res - HTTP response.
  * @param session - authenticated session.
  */
-function renewIfNeeded(gate, res, session) {
+function renewIfNeeded(gate, res, session, req) {
   const now = Date.now();
   const remaining = Number(session.record.exp) - now;
   if (remaining > gate.settings.renewBeforeDays * DAY_MS) return;
@@ -283,7 +301,7 @@ function renewIfNeeded(gate, res, session) {
     user: session.record.user,
     issuedAt: session.record.created,
     exp,
-  });
+  }, req);
 }
 
 /**
@@ -527,7 +545,7 @@ function serveLogin(gate, req, res, url, session) {
       res,
       serializeCookie('dshx_gate_csrf', csrf, {
         maxAgeSeconds: 3600,
-        secure: secureCookies(gate),
+        secure: secureCookies(gate, req),
         httpOnly: true,
         sameSite: 'Strict',
       }),
@@ -617,7 +635,7 @@ async function serveLoginSubmit(gate, req, res) {
     exp,
   };
   gate.store.saveSession(id, session);
-  writeSessionCookie(gate, res, { id, user: username, issuedAt: now, exp });
+  writeSessionCookie(gate, res, { id, user: username, issuedAt: now, exp }, req);
   gate.store.audit({ event: 'login', ok: true, ip, user: username, device: session.device });
 
   // Prefer the launch URL: this also mints the official cookie in the same
@@ -645,7 +663,7 @@ function serveLogout(gate, req, res, session) {
     res,
     serializeCookie(gate.settings.cookieName, '', {
       maxAgeSeconds: 0,
-      secure: secureCookies(gate),
+      secure: secureCookies(gate, req),
       sameSite: 'Lax',
     }),
   );
@@ -795,11 +813,11 @@ export function apply(ctx, config) {
     settings,
     dir,
     key,
-    describe: () => ({
+    describe: (req) => ({
       on: gate.armed,
       launch: currentLaunchUrl(gate),
       protocol: gate.ctx.webServer?.protocol ?? '',
-      secureCookies: secureCookies(gate),
+      secureCookies: secureCookies(gate, req),
       // What the host itself publishes, so the settings page can show the
       // address a blank `publicUrl` already means instead of a made-up example.
       advertised: advertisedUrl(gate),
@@ -862,7 +880,7 @@ export function apply(ctx, config) {
     }
     const session = authenticate(gate, req);
     if (session) {
-      renewIfNeeded(gate, res, session);
+      renewIfNeeded(gate, res, session, req);
       const seen = Date.now();
       if (seen - Number(session.record.seen) > 3_600_000) {
         gate.store.saveSession(session.id, { ...session.record, seen });

@@ -110,7 +110,7 @@ npm publish --access public --registry=https://registry.npmjs.org
   config:
     sessionDays: 30          # 门 cookie 寿命，也是滑动窗口
     renewBeforeDays: 5       # 剩余天数低于此值时续期
-    cookieSecure: auto       # auto = 生效地址是 https 就加 Secure
+    cookieSecure: auto       # auto = 本次请求是 https 就加 Secure
     trustProxy: true         # 用 X-Forwarded-For 做限速与审计，不用于鉴权
     publicUrl: https://d.xfeng.cc   # 留空 = 用宿主公布的地址（见下）
     launchUrl: ''            # 一般留空，自动从 entry-url 事件取
@@ -214,7 +214,7 @@ curl -s -b j.txt -o /dev/null -w '%{http_code}\n' $B/              # 200（浏�
 本地不装 DSH 也能跑逻辑自测：
 
 ```sh
-node test/smoke.mjs   # 34/34
+node test/smoke.mjs   # 39/39
 ```
 
 ## 实现要点（踩过的坑）
@@ -228,11 +228,15 @@ node test/smoke.mjs   # 34/34
 3. **不读、不伪造官方 cookie**。
    官方 cookie 名是 `<prefix>+base64url(sha256(authority))`，为此写死格式等于自绑版本。我们只信「361 重定向到官方 launch URL」这一条公开契约。
 
-4. **凭据只从 cookie 来**。
-   `X-Forwarded-For` 只用于限速和审计，永不参与鉴权；`secure` 属性按生效地址
-   （`publicUrl`，留空则宿主公布的地址）与监听协议推断，绝不信任转发头。
-   公网实例通常跑在 TLS 终止代理后面，监听器只会说 `http:`，此时公布地址里的
-   `https://` 是唯一的判断依据。
+4. **凭据只从 cookie 来；`Secure` 只看这次连接**。
+   `X-Forwarded-For` 只用于限速和审计，永不参与鉴权。
+   `secure` 属性**跟着当前请求的协议走**：`x-forwarded-proto`（`trustProxy` 时）→
+   `req.socket.encrypted` → 监听器协议，都没有请求上下文时才回落到生效地址。
+   早先版本按「生效地址是 https」判断，于是 `publicUrl: https://…` 会让 csrf cookie
+   也带上 `Secure`；浏览器从 `http://<局域网IP>:3280` 打开登录页时**直接丢弃**这条
+   cookie，表单提交回来读不到 → 一律退化成「请求无效，请重试」（`e=request`，
+   `audit.log` 里是 `reason:"csrf"`）。同一条门同时被公网 https 和局域网 http 访问，
+   这个判断就不能基于「我们对外宣称的地址」。
 
 5. **跳转要用请求自己的 origin**。
    launch URL 是给手机/公网用的（`--public-url`），桌面 App 却是个停在
@@ -245,7 +249,10 @@ node test/smoke.mjs   # 34/34
 6. **状态目录损坏不能锁死自己**。
    `store.js` 遇到坏 JSON 会改名 `.corrupt-<ts>` 后重建；签名密钥读不到时插件**主动不装门**并报错，而不是把所有请求挡在外面。
 
-7. **别用 `window.confirm` / `alert` / `prompt`**。
+7. **CSRF cookie 与 `Secure` 的耦合会让 http 入口登不进去**。见第 4 条。排查口诀：
+   登录页能出、点了提交只回到「请求无效」→ 先看 `audit.log` 里是不是 `reason:"csrf"`。
+
+8. **别用 `window.confirm` / `alert` / `prompt`**。
    桌面壳（wry 0.58 的 `WryWebViewUIDelegate`）只实现了文件选择、媒体权限、新建窗口
    三个回调，没有 `runJavaScriptConfirmPanelWithMessage:...`。未实现的回调等于「取消」，
    所以 `window.confirm()` 恒返回 `false` —— 按钮点下去既不弹窗也不执行，看起来像坏了。

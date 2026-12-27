@@ -161,7 +161,7 @@ function sessionRow(id, record, currentId) {
  * @param api.settings - live settings object, mutated in place on save.
  * @param api.dir - gate data directory.
  * @param api.key - cookie signing key, used to spot the caller's own session.
- * @param api.describe - returns runtime facts: `{on, launch, protocol, secureCookies, advertised, effectivePublicUrl}`.
+ * @param api.describe - returns runtime facts from a request: `(req) => {on, launch, protocol, secureCookies, advertised, effectivePublicUrl}`.
  * @param api.save - persists a settings patch and applies it live.
  * @param api.changed - recomputes derived state after accounts change.
  * @returns the handler.
@@ -188,7 +188,7 @@ export function adminHandler(api) {
    * @param res - HTTP response.
    */
   const getState = (req, res) => {
-    const facts = api.describe() ?? {};
+    const facts = api.describe(req) ?? {};
     const currentId = callerSession(req);
     const users = api.store.users();
     const sessions = api.store.sessions();

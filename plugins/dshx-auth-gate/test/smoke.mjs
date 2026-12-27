@@ -575,9 +575,9 @@ check('admin state lists settings, accounts, sessions', () => {
    * @param config - extra plugin config.
    * @returns parsed admin state.
    */
-  const stateFor = async (ctx2, config = {}) => {
+  const stateFor = async (ctx2, config = {}, headers = {}) => {
     apply(ctx2, { dataDir: dir2, ...config });
-    const res = await callAdmin(routes2.get('/__gate/admin'), { url: '/__gate/admin/state' });
+    const res = await callAdmin(routes2.get('/__gate/admin'), { url: '/__gate/admin/state', headers });
     return JSON.parse(res.body);
   };
 
@@ -586,9 +586,16 @@ check('admin state lists settings, accounts, sessions', () => {
   check('advertised address comes from the web runtime', () => {
     assert.equal(viaApp.runtime.advertised, 'https://d.example.com');
     assert.equal(viaApp.runtime.effectivePublicUrl, 'https://d.example.com');
-    // https is the only evidence available behind a TLS-terminating proxy.
-    assert.equal(viaApp.runtime.secureCookies, true);
     assert.equal(viaApp.settings.publicUrl, '');
+  });
+
+  // `Secure` follows the connection carrying the cookie. A plain-HTTP caller on
+  // the very same host must not get one, or the browser drops it.
+  const overHttps = await stateFor(makeCtx('https://d.example.com/'), {}, { 'x-forwarded-proto': 'https' });
+  const overHttp = await stateFor(makeCtx('https://d.example.com/'), {}, { 'x-forwarded-proto': 'http' });
+  check('secure cookies follow the request scheme, not the published address', () => {
+    assert.equal(overHttps.runtime.secureCookies, true);
+    assert.equal(overHttp.runtime.secureCookies, false);
   });
 
   // Without a web runtime the listener origin is the fallback; http keeps the
@@ -599,12 +606,24 @@ check('admin state lists settings, accounts, sessions', () => {
     assert.equal(viaOrigin.runtime.secureCookies, false);
   });
 
+  // A plain listener still gets Secure cookies when a proxy reports TLS.
+  const proxied = await stateFor(makeCtx(undefined, 'http://127.0.0.1:3280'), {}, { 'x-forwarded-proto': 'https' });
+  check('a TLS-terminating proxy flips secure cookies on', () => {
+    assert.equal(proxied.runtime.secureCookies, true);
+  });
+
   // An explicit setting always wins over what the host publishes.
   const explicit = await stateFor(makeCtx('https://d.example.com/'), { publicUrl: 'http://box.local:3280' });
   check('explicit publicUrl wins over the advertised address', () => {
     assert.equal(explicit.runtime.advertised, 'https://d.example.com');
     assert.equal(explicit.runtime.effectivePublicUrl, 'http://box.local:3280');
     assert.equal(explicit.runtime.secureCookies, false);
+  });
+
+  // An operator who pins the policy still wins over the connection.
+  const forced = await stateFor(makeCtx('https://d.example.com/'), { cookieSecure: 'never' }, { 'x-forwarded-proto': 'https' });
+  check('an explicit cookieSecure overrides the request scheme', () => {
+    assert.equal(forced.runtime.secureCookies, false);
   });
 
   // Reading the origin before the listener binds throws, and that must not
@@ -617,6 +636,48 @@ check('admin state lists settings, accounts, sessions', () => {
   });
 
   rmSync(dir2, { recursive: true, force: true });
+}
+
+// 16. The reported login failure: an https public URL made every cookie
+//     `Secure`, so a browser on plain http dropped the CSRF cookie and each
+//     submit came back as `e=request`. The cookie must follow the connection.
+{
+  const dir3 = mkdtempSync(join(tmpdir(), 'dshx-gate-secure-'));
+  const store3 = new GateStore(resolveDataDir(dir3));
+  store3.saveUser('alice', hashPassword('correct horse battery'));
+  /** Run a request through a gate whose public URL is https. */
+  const loginOver = async (headers) => {
+    const seen = {};
+    const local = {
+      webServer: {
+        protocol: 'http:',
+        register() {
+          return () => {};
+        },
+      },
+      logger,
+      on(name, handler) {
+        (seen[name] ??= []).push(handler);
+        return () => {};
+      },
+    };
+    apply(local, { dataDir: dir3, publicUrl: 'https://d.example.com', trustProxy: true });
+    const req = makeReq({ url: '/__gate/login', headers: { accept: 'text/html', ...headers } });
+    const res = makeRes();
+    for (const handler of seen['webserver/request']) await handler(req, res, async () => {});
+    const cookie = res.cookies.find((value) => value.startsWith('dshx_gate_csrf='));
+    assert.ok(cookie, 'csrf cookie missing');
+    return cookie;
+  };
+  const plain = await loginOver({});
+  const tls = await loginOver({ 'x-forwarded-proto': 'https' });
+  check('csrf cookie is not Secure when the page was loaded over http', () => {
+    assert.doesNotMatch(plain, /;\s*Secure/i);
+  });
+  check('csrf cookie is Secure when the request came through TLS', () => {
+    assert.match(tls, /;\s*Secure/i);
+  });
+  rmSync(dir3, { recursive: true, force: true });
 }
 
 rmSync(dir, { recursive: true, force: true });
