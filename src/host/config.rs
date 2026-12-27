@@ -37,16 +37,16 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Self {
-        // 端口策略：默认 3380（避开 `dsh web` 常用的 3000/3080/3180，
-        // 也方便固定端口做隧道转发）。被占就顺序往上找，最后退回系统临时端口。
+        // 端口策略：默认 3080（`dsh web` 的惯例端口，反代/隧道那边也写这个），
+        // 也方便固定端口做隧道转发。被占就顺序往上找，最后退回系统临时端口。
         // DSH_X_PORT 可以强制指定。
-        // 端口优先级：DSH_X_PORT > remote.json 的 port > 3380。
+        // 端口优先级：DSH_X_PORT > remote.json 的 port > 3080。
         // 固定端口是隧道转发的前提——frpc 那边写死了「域名 → 本机某端口」，
         // 每次启动换端口会让公网地址时通时不通。
         let remote = crate::host::remote::Remote::load();
         let preferred = crate::support::env::num::<u16>("DSH_X_PORT")
             .or(remote.port)
-            .unwrap_or(3380);
+            .unwrap_or(3080);
         let port = crate::host::port::pick_port(preferred);
         Self {
             port,

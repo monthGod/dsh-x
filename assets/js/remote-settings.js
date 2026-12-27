@@ -143,8 +143,8 @@
         <div class="field">
           <label class="label" for="dshx-port">监听端口</label>
           <input id="dshx-port" type="number" min="1024" max="65535" step="1"
-                 placeholder="自动（3380 起顺延）">
-          <p class="hint">隧道/反向代理要固定端口时填，例如 3280；留空就让 App 自己挑空位。</p>
+                 placeholder="自动（3080 起顺延）">
+          <p class="hint">隧道/反向代理要固定端口时填，例如 3080；留空就让 App 自己挑空位。</p>
         </div>
 
         <div class="field">
@@ -152,7 +152,7 @@
           <div class="chips" data-chips></div>
           <div class="row">
             <input type="text" spellcheck="false" autocomplete="off" data-host-input
-                   placeholder="192.168.1.5:3380 或 nas.local">
+                   placeholder="192.168.1.5:3080 或 nas.local">
             <button class="act" type="button" data-host-add>添加</button>
           </div>
           <p class="hint">只填 host 或 host:端口，不带 http://。公网地址的主机名会自动放行，不用重复加。</p>
