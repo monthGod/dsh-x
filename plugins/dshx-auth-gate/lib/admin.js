@@ -22,8 +22,8 @@ export const ADMIN_PATH = '/__gate/admin';
 /** Request bodies are tiny; anything larger is a mistake or an attack. */
 const BODY_LIMIT = 64 * 1024;
 
-/** Password floor for accounts created from the page. */
-const MIN_PASSWORD = 8;
+/** Password floor for accounts created from the page; same as the CLI's. */
+const MIN_PASSWORD = 6;
 
 /**
  * Send one JSON response.

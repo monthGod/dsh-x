@@ -389,7 +389,7 @@ window.__ModuleLoader__.load({
 			const [password, setPassword] = useState("");
 			const [confirm, setConfirm] = useState("");
 			const users = state.users ?? [];
-			const ready = name.trim().length > 0 && password.length >= 8 && password === confirm;
+			const ready = name.trim().length > 0 && password.length >= 6 && password === confirm;
 			const submit = () => {
 				if (!ready) return;
 				onUser(name.trim(), password);
@@ -426,7 +426,7 @@ window.__ModuleLoader__.load({
 				react.createElement("div", { className: "dxg-row", style: { borderBottom: 0 } },
 					react.createElement("div", { className: "dxg-row-main" },
 						react.createElement("span", { className: "dxg-row-label" }, "新增账号 / 重设口令"),
-						react.createElement("span", { className: "dxg-row-hint" }, "口令至少 8 位；同名账号会被覆盖，其现有会话一并失效"),
+						react.createElement("span", { className: "dxg-row-hint" }, "口令至少 6 位；同名账号会被覆盖，其现有会话一并失效"),
 					),
 				),
 				react.createElement("div", { style: { display: "flex", flexWrap: "wrap", gap: 8, paddingBottom: 14 } },

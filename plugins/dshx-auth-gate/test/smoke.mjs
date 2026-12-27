@@ -464,11 +464,23 @@ check('admin state lists settings, accounts, sessions', () => {
     method: 'POST',
     url: '/__gate/admin/user',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ name: 'bob', password: 'short' }),
+    body: JSON.stringify({ name: 'bob', password: '12345' }),
   });
   check('admin refuses a short password', () => {
     assert.equal(short.statusCode, 400);
-    assert.match(JSON.parse(short.body).error, /至少 8 位/);
+    assert.match(JSON.parse(short.body).error, /至少 6 位/);
+  });
+  // The floor matches the CLI: six characters is accepted, five is not.
+  const floor = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/user',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'carol', password: 'abcdef' }),
+  });
+  check('admin accepts a six-character password', () => {
+    assert.equal(floor.statusCode, 200);
+    const saved = JSON.parse(readFileSync(join(dir, 'users.json'), 'utf8')).users;
+    assert.ok(saved.carol, 'carol was not created');
   });
   const created = await callAdmin(admin, {
     method: 'POST',

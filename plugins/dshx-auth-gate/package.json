@@ -1,6 +1,6 @@
 {
   "name": "dshx-auth-gate",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "在DSH网站前的账户+密码门：30天滑动会话、官方启动令牌cookie的静默重生成，并且全部配置都能在设置页「远程设置」里改。",
   "type": "module",
   "main": "lib/index.js",

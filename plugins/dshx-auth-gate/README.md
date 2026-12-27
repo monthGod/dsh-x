@@ -56,8 +56,8 @@ node ~/.dsh/profiles/web/node_modules/dshx-auth-gate/bin/dshx-gate.js useradd al
 ```
 
 密码走隐藏输入，scrypt(N=32768,r=8,p=1) 存在 `~/.dsh/auth-gate/users.json`（0600）。
-CLI 只要求 ≥6 位（方便局域网自用的弱口令），但**公网可达时至少 12 位**：单靠
-失败锁定挡不住慢速撞库。
+设置页与 CLI 的下限一致，都是 **6 位**（方便局域网自用的弱口令）。但**公网可达时建议
+至少 12 位**：单靠失败锁定挡不住慢速撞库。
 
 ### 启动监听器
 
@@ -214,7 +214,7 @@ curl -s -b j.txt -o /dev/null -w '%{http_code}\n' $B/              # 200（浏�
 本地不装 DSH 也能跑逻辑自测：
 
 ```sh
-node test/smoke.mjs   # 33/33
+node test/smoke.mjs   # 34/34
 ```
 
 ## 实现要点（踩过的坑）
