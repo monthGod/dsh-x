@@ -8,7 +8,7 @@ use std::path::PathBuf;
 pub struct Config {
     /// dsh web 监听端口
     pub port: u16,
-    /// 期望端口（被占就往上找；回收自己的遗留 dsh 后回到它）
+    /// 期望端口。**被占不换端口**：反代/隧道写死了它，换掉等于断公网
     pub preferred_port: u16,
     /// 绑定地址（DSH_X_HOST）：要给局域网/远程访问就填本机网卡的具体 IP。
     /// dsh 拒绝通配地址，0.0.0.0 无效，必须是 192.168.x.x 这类字面量。
@@ -37,19 +37,16 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> Self {
-        // 端口策略：默认 3080（`dsh web` 的惯例端口，反代/隧道那边也写这个），
-        // 也方便固定端口做隧道转发。被占就顺序往上找，最后退回系统临时端口。
-        // DSH_X_PORT 可以强制指定。
+        // 端口策略：默认 3080（`dsh web` 的惯例端口，反代/隧道那边也写这个）。
+        // **只有一个答案**——被占就报错页，不再往上顺延：frpc 的 localPort 是
+        // 写死的，壳偷偷换端口只会让公网 503，用户还看不出为什么。
         // 端口优先级：DSH_X_PORT > remote.json 的 port > 3080。
-        // 固定端口是隧道转发的前提——frpc 那边写死了「域名 → 本机某端口」，
-        // 每次启动换端口会让公网地址时通时不通。
         let remote = crate::host::remote::Remote::load();
         let preferred = crate::support::env::num::<u16>("DSH_X_PORT")
             .or(remote.port)
             .unwrap_or(3080);
-        let port = crate::host::port::pick_port(preferred);
         Self {
-            port,
+            port: preferred,
             preferred_port: preferred,
             host: crate::support::env::opt("DSH_X_HOST"),
             remote,
@@ -67,11 +64,10 @@ impl Config {
         }
     }
 
-    /// 拿到单实例锁后再调：先回收本 App 遗留的 dsh（它占着首选端口、且 token
-    /// 拿不回来），再重新挑端口，避免端口每次启动往上漂。
+    /// 拿到单实例锁后再调：回收本 App 遗留的 dsh（它占着首选端口、token 也拿不
+    /// 回来）。**不重挑端口**——端口就是配置里那一个，被占要报错而不是绕开。
     pub fn reclaim_and_repick(&mut self) {
         crate::host::port::reclaim_our_port(self.preferred_port);
-        self.port = crate::host::port::pick_port(self.preferred_port);
     }
 
     pub fn base(&self) -> String {

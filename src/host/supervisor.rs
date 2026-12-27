@@ -131,10 +131,7 @@ fn run(
     match first {
         auth::Probe::Refused => {}
         auth::Probe::NonHttp => {
-            return Err(Failure::new(
-                Code::PortBusyNonHttp,
-                format!("{base} 被非 HTTP 服务占用"),
-            ))
+            return Err(port_busy(port, remote, "非 HTTP 服务"));
         }
         auth::Probe::Http => {
             // 端口上已经有 HTTP 服务。如果它是别人启动的 dsh，token 只在它启动时
@@ -146,14 +143,7 @@ fn run(
                 // 「是不是我们的」只看 dsh.pid/dsh.port 记录，不再猜命令行：正常
                 // `dsh web` 的 argv 里没有可依赖的标记。
                 if !port::reclaim_our_port(port) {
-                    return Err(Failure::new(
-                        Code::AuthRequired,
-                        format!(
-                            "{base} 上有另一个 dsh 在跑，它不是本 App 记录在案的进程，\
-                             访问 token 无法获取。\n\
-                             请先结束它（DSH X 要自己拉起 dsh 才能拿到 token），再点重试。"
-                        ),
-                    ));
+                    return Err(port_busy(port, remote, "另一个 dsh 在跑，token 拿不到"));
                 }
             } else {
                 // 决策 3：优先复用，不 spawn、不杀进程。靠持久 cookie 免认证。
@@ -297,6 +287,26 @@ pub fn start_health(base: String, interval: Duration, proxy: EventLoopProxy<User
 
 fn status(proxy: &EventLoopProxy<UserEvent>, s: String) {
     let _ = proxy.send_event(UserEvent::Status(s));
+}
+
+/// 端口被占且不能回收：**不换端口**，直接把「谁占着、为什么不能绕开」摆到
+/// 错误页上。
+///
+/// 换端口曾经是默认行为，后果是壳悄悄跑到 3081 而 frpc 仍对着 3080——公网
+/// 一直 503，用户完全看不出发生了什么（2026-12-27）。隧道/反代是这个 App 的
+/// 主要用法，端口必须是一个确定的数，所以这里只报错。
+fn port_busy(port: u16, remote: &crate::host::remote::Remote, what: &str) -> Failure {
+    let public = remote
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    eprintln!(
+        "[DSH X] 端口 {port} 被占用（{what}），拒绝换端口：{}",
+        public.unwrap_or("未配置公网地址")
+    );
+    Failure::new(Code::PortBusy, port::busy_detail(port, public))
+        .with_title(format!("端口 {port} 被占用，DSH X 不会自己换端口。"))
 }
 
 /// 退出时回收：置 QUITTING、杀进程组，**确认组真的没了**才清 pid/端口记录。

@@ -174,7 +174,7 @@ impl Remote {
             format!("[\n{hosts}\n  ]")
         };
         format!(
-            "{{\n  \"_readme\": [\n    \"port：固定本机监听端口（隧道转发要它），留空则用 3080 起顺延\",\n    \"publicUrl：浏览器实际访问的地址，例如 https://d.xfeng.cc\",\n    \"trustedHosts：额外放行的 authority（host 或 host:port），手机走局域网时把 http://192.168.1.5:3080 这类地址的 authority 也加进来\",\n    \"publicUrl 的 authority 会自动进 trustedHosts，不用重复写\",\n    \"这份文件由 App 的「工具 → 远程配置…」写入；手改也认，改完点「重新加载远程配置」\"\n  ],\n  \"port\": {port},\n  \"publicUrl\": {public_url},\n  \"trustedHosts\": {hosts}\n}}\n"
+            "{{\n  \"_readme\": [\n    \"port：固定本机监听端口，隧道/反向代理那边要跟它对齐；留空用 3080\",\n    \"publicUrl：浏览器实际访问的地址，例如 https://d.xfeng.cc\",\n    \"trustedHosts：额外放行的 authority（host 或 host:port），手机走局域网时把 http://192.168.1.5:3080 这类地址的 authority 也加进来\",\n    \"publicUrl 的 authority 会自动进 trustedHosts，不用重复写\",\n    \"端口被别的程序占住时 App 会报错而不会自己换端口——换了隧道那边就对不上了\",\n    \"这份文件由 App 的「工具 → 远程配置…」写入；手改也认，改完点「重新加载远程配置」\"\n  ],\n  \"port\": {port},\n  \"publicUrl\": {public_url},\n  \"trustedHosts\": {hosts}\n}}\n"
         )
     }
 

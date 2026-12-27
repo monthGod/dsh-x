@@ -60,7 +60,7 @@ pub const LOADING: &str = r#"<!doctype html>
 
 /// 红灯错误页：错误码 + 文案 + 详情 + 重试
 pub fn error_page(f: &Failure) -> String {
-    let title = escape(f.code.message());
+    let title = escape(f.heading());
     let code = escape(f.code.as_str());
     let detail = escape(&f.detail);
     let detail_block = if detail.is_empty() {
@@ -71,7 +71,8 @@ pub fn error_page(f: &Failure) -> String {
     // 重试按钮：postMessage 给宿主
     let hint = match f.code {
         Code::NotFound => "安装后点重试，或设置 DSH_X_BIN 指定路径",
-        Code::PortBusyNonHttp => "设置 DSH_X_PORT 换一个端口",
+        // 不劝人换端口：换了端口隧道就断了，要动的是占用者或隧道那边
+        Code::PortBusy => "这里的端口不会自动换：隧道/反向代理正对着它",
         _ => "点重试会重新走一遍启动流程",
     };
     format!(

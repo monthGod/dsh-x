@@ -143,8 +143,8 @@
         <div class="field">
           <label class="label" for="dshx-port">监听端口</label>
           <input id="dshx-port" type="number" min="1024" max="65535" step="1"
-                 placeholder="自动（3080 起顺延）">
-          <p class="hint">隧道/反向代理要固定端口时填，例如 3080；留空就让 App 自己挑空位。</p>
+                 placeholder="默认 3080">
+          <p class="hint">隧道/反向代理要跟这个端口对齐，例如 3080；留空用 3080。被占时 App 会报错，不会自己换端口。</p>
         </div>
 
         <div class="field">

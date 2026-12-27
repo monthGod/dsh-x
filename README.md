@@ -151,7 +151,7 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 |---|---|---|---|
 | `~/Library/Application Support/DSH X/instance.lock` | 壳（`main.rs:736` 单实例段） | flock 用的空锁文件 | **别删**：锁的是 inode，删掉/替换后新实例能立刻再拿到锁，等于单实例失效 |
 | `…/DSH X/instance.pid` | 壳（`main.rs` 单实例段） | 当前壳 pid（仅用于「把已有实例叫到前面」） | 可删 |
-| `…/DSH X/dsh.pid` + `dsh.port` | 壳（`host/port.rs`，原子写） | 自己拉起的 dsh 的 pid 与端口（两文件成对读）；崩溃后只用它认领孤儿 | 可删；壳就不再回收上次的 dsh（端口顺延，不会误杀） |
+| `…/DSH X/dsh.pid` + `dsh.port` | 壳（`host/port.rs`，原子写） | 自己拉起的 dsh 的 pid 与端口（两文件成对读）；崩溃后只用它认领孤儿 | 可删；壳就不再回收上次的 dsh（不会误杀，端口也不会自己换） |
 | `…/DSH X/url.txt` | 壳（`host/auth.rs:24`，0600） | 带 token 的完整访问 URL | 可删；**含访问令牌，别外传** |
 | `…/DSH X/remote.json` | 壳（菜单「工具 → 远程配置…」的表单写；「打开配置文件…」写空模板） | 公网地址 `publicUrl` + 额外放行的 authority `trustedHosts`（`host/remote.rs`） | **可以改**：改完点「重新加载远程配置」，不用退 App；表单保存会自动重启 dsh |
 | `~/Library/Logs/DSH X/DSH X.log`（+ `.1`） | 壳（`main.rs:128`） | 全部 stdout/stderr（含 dsh 输出），2MB 轮转，只留一份 | 可删；`DSH_X_LOG=0` 关掉落盘 |
@@ -179,7 +179,7 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 5. **回收上次的自己**：`cfg.reclaim_and_repick()` —— 只认 `dsh.pid`/`dsh.port` 记录：
    记录的 pid 还活着、且 `lsof` 显示正是它在监听这个端口，才 `SIGTERM` 进程组，
    10s 不退则 `SIGKILL`，然后重挑端口。没有记录 / pid 已死 / 端口对不上 → 一律不杀，
-   日志写明原因（`端口 P 被其它进程占用（…），不回收`）并按端口顺延处理。
+   日志写明原因（`端口 P 被其它进程占用（…），不回收`），**不换端口**：留到第 9 步报错。
    **不再看命令行**：正常 `dsh web` 的 argv 里没有可依赖的标记。
 6. **建窗口**：1200×800（最小 640×400），去掉标题栏但保留红绿灯（`hide_titlebar` +
    `chrome::position_traffic_lights`），页面顶部让出 48pt 给红绿灯，那段留白可拖可双击缩放。
@@ -188,9 +188,10 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 9. **拉起 dsh**（`DSH_X_STATIC` 时跳过）：
    - 先 `embed::prepare("web")` 把包内插件同步进 profile（失败只打日志，不挡启动）；
    - `supervisor::start(port, base, bin, host)`：
-     - 探测端口：**Refused** → spawn；**非 HTTP** → 报 `port_busy_non_http`；**HTTP** →
+     - 探测端口：**Refused** → spawn；**非 HTTP** → 报 `port_busy`（错误页写清占用者，
+         且**不换端口**）；**HTTP** →
        - `needs_auth`（无 token 请求拿到 401）→ 认领本 App 遗留 dsh 杀掉重拉，否则报
-         `auth_required`（提示先结束那个 dsh：它的 token 只在它启动时打到 stdout，拿不到）；
+         `port_busy`（端口上是别人的 dsh，token 拿不到；同样不换端口）；
        - 不需要认证 → **复用**（`UserEvent::Reusing`），直接导航，不 spawn。
    - spawn 命令行：`dsh web --no-open --port <P>`；设了 `DSH_X_HOST` 时补
      `--host <ip> --trusted-host <ip>:<P>`。**壳不注入任何 `--patch`**：内置插件走 profile
@@ -203,8 +204,9 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 11. **渲染进程看门狗**：页面就绪后每 20s 检查一次页面进程是否还在；不在就静默重载一次，
     再死才报错（不重建 WebView）。休眠中跳过这项检查，否则会把我们自己杀掉的进程当成崩溃。
 
-**端口**：默认首选 **3080**（与 `dsh web` 惯例一致，反代/隧道直接对着它写），被占则在 3080–3119 里找一个空闲的，
-都不行才让系统给临时端口。实际端口只由壳决定，dsh 从不自己挑。
+**端口**：默认 **3080**（与 `dsh web` 惯例一致，反代/隧道直接对着它写）。**被占就报错，不换端口**：
+隧道那边（例如 frpc 的 `localPort`）写死的是这个数，壳偷偷换端口只会让公网 503 而用户看不出原因，
+所以宁可让错误页说清楚「谁占着、隧道指着它、释放或改隧道端口」。端口只由壳决定，dsh 从不自己挑。
 
 ---
 
@@ -395,7 +397,7 @@ open "target/dist/DSH X.app"
 
 - `port`：固定本机监听端口。隧道那边写死了「域名 → 本机端口」（例如 frpc 的
   `d-site` → `127.0.0.1:3080`），端口每次自己挑就会时通时不通。优先级：
-  `DSH_X_PORT` > 本字段 > 默认 3080（被占则顺延）。
+  `DSH_X_PORT` > 本字段 > 默认 3080。**被占不会换端口**（换了隧道就对不上），只会报错。
 - `publicUrl`：手机/外网用的地址，会作为 `--public-url` 传给 dsh（dsh 打印的 token 链接
   就用它）。地址里的 authority 自动算进放行名单。
 - `trustedHosts`：额外放行的 `host[:port]`，局域网直连（如 `10.0.89.102:3080`）要写进来。
@@ -548,7 +550,7 @@ TCC 没有「只读授权位、不弹窗」的公开接口，`authorized` 以「
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DSH_X_PORT` | 3080 | 首选端口；占用则 3080–3119 内顺延 |
+| `DSH_X_PORT` | 3080 | 监听端口；被占则报错，不顺延（隧道要跟它对齐） |
 | `DSH_X_HOST` | 回环 | 绑定地址。给局域网用填网卡 IP（如 `10.0.89.102`）；**`0.0.0.0` 会被 dsh 拒绝**；非回环会自动补 `--trusted-host <ip>:<port>` |
 | `DSH_X_BIN` | PATH 查找 | dsh 可执行文件（旧名 `DSH_BIN` 仍兼容，优先 `DSH_X_BIN`） |
 | `DSH_X_HIBERNATE_SECS` | 60 | 隐藏多久后卸页面 + 杀页面进程（0 = 关窗即进入） |
@@ -601,14 +603,14 @@ DSH_X_BRIDGE_TEST=1 ./target/release/dshx      # 页内桥：找到哪些插件�
 1. **双击没反应 / 窗口空白** → 看 `~/Library/Logs/DSH X/DSH X.log`；没有文件说明启动更早就
    失败了（终端里跑一次看 stderr）。
 2. **错误页有码** → 按码定位：`not_found`（dsh 没装/路径不对）、`spawn_failed`、
-   `port_busy_non_http`、`timeout`（60s 没就绪）、`dsh_exited`、`unreachable`、
-   `renderer_failed`、`auth_required`（端口上已有别人的 dsh，token 拿不到）。
+   `port_busy`（端口被别的程序占着，页面会写清是谁、为什么不能换端口）、
+   `timeout`（60s 没就绪）、`dsh_exited`、`unreachable`、`renderer_failed`。
 3. **远程打不开** → 确认 `DSH_X_HOST` 是具体网卡 IP、防火墙放行该端口；注意绑了网卡就
    不再监听回环（本机也要用那个 IP 访问）。菜单「工具 → 复制远程访问链接」拿完整 URL。
-4. **端口一直往上漂** → 是「回收失败」：日志里搜 `回收` / `不回收` / `SIGKILL`；
-   日志会写明原因（没有记录 / 记录的 pid 已死 / 端口不符）。只有 `dsh.pid`+`dsh.port`
-   记录在案、且该 pid 正在监听目标端口的 dsh 才会被回收。
-   `./scripts/port-selftest.sh` 可独立验证这四条判定。
+4. **错误页说 `端口 3080 被占用`** → 端口不会自己换（换了隧道就对不上）。错误页里已经写明
+   占用者的 pid 与命令行；结束它，或把它挪到别的端口，再点重试。若是本 App 上次拉起的 dsh
+   没退干净，日志里搜 `回收` / `不回收` / `SIGKILL`，只有 `dsh.pid`+`dsh.port` 记录在案、
+   且该 pid 正在监听目标端口的 dsh 才会被回收。`./scripts/port-selftest.sh` 可独立验证这四条判定。
 5. **内存没降** → 确认隐藏超过 `DSH_X_HIBERNATE_SECS`；日志应有
    `hibernate: 卸载页面 -> about:blank` 与杀页面进程的记录；用 `DSH_X_METRICS=1` 对照
    `page=` 是否归零。
@@ -622,8 +624,8 @@ DSH_X_BRIDGE_TEST=1 ./target/release/dshx      # 页内桥：找到哪些插件�
 ### 测试现状
 
 `cargo test` 覆盖 `support/paths.rs`（数据目录层级）、`host/auth.rs`（token、统一 HTTP
-探测）、`host/port.rs`（端口顺延）、`cua/helper.rs`（路径选择 / 可执行判定）、
+探测）、`host/port.rs`（端口占用详情）、`cua/helper.rs`（路径选择 / 可执行判定）、
 `cua/feed.rs`（帧解析/去噪）、`app/shell.rs`（内部 URL 判定）、`preview/mod.rs`（淡出
-曲线）的纯函数，共 20 个用例；
+曲线）的纯函数，共 44 个用例；
 端口认领走 `scripts/port-selftest.sh` 的进程级自测（真实 `nc` 监听 + 临时 HOME）。
 GUI 行为靠 `DSH_X_*` 自检入口与 `scripts/` 下的压测脚本人工验证。

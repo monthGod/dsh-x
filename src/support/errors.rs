@@ -1,4 +1,5 @@
-//! 8 个错误码与中文文案，1:1 对齐参考实现 `last/src/errors.js` + `error-messages.js`。
+//! 错误码与中文文案。`port_busy` 取代了旧的 `port_busy_non_http` / `auth_required`：
+//! 端口被占只有一种处理方式（报错、不换端口），拆成两个码反而让文案互相矛盾。
 
 use std::fmt;
 
@@ -6,12 +7,12 @@ use std::fmt;
 pub enum Code {
     NotFound,
     SpawnFailed,
-    PortBusyNonHttp,
+    /// 监听端口被别的进程占着，壳拒绝换端口（换端口会断掉隧道/反代）
+    PortBusy,
     Timeout,
     DshExited,
     Unreachable,
     RendererFailed,
-    AuthRequired,
 }
 
 impl Code {
@@ -19,12 +20,11 @@ impl Code {
         match self {
             Self::NotFound => "not_found",
             Self::SpawnFailed => "spawn_failed",
-            Self::PortBusyNonHttp => "port_busy_non_http",
+            Self::PortBusy => "port_busy",
             Self::Timeout => "timeout",
             Self::DshExited => "dsh_exited",
             Self::Unreachable => "unreachable",
             Self::RendererFailed => "renderer_failed",
-            Self::AuthRequired => "auth_required",
         }
     }
 
@@ -34,16 +34,11 @@ impl Code {
                 "未找到 dsh。请先安装 @deepseek-ai/dsh，或设置环境变量 DSH_X_BIN 为可执行文件路径。"
             }
             Self::SpawnFailed => "启动 dsh 失败。请检查 DSH_X_BIN / 安装是否完整后重试。",
-            Self::PortBusyNonHttp => {
-                "目标端口已被其它程序占用（非 HTTP）。请更换 DSH_X_PORT 或释放该端口后重试。"
-            }
+            Self::PortBusy => "监听端口被其它程序占用。请释放该端口，或把占用它的程序换到别的端口。",
             Self::Timeout => "dsh web 未在时限内就绪。请查看终端中 dsh 日志后重试。",
             Self::DshExited => "dsh 已退出。可点击重试重新启动。",
             Self::Unreachable => "本地服务不可达（可能已停止）。可点击重试。",
             Self::RendererFailed => "页面加载失败。可点击重试。",
-            Self::AuthRequired => {
-                "dsh web 未能完成启动认证。请点击重试；若仍失败，请确认本机 dsh 版本支持 web 启动令牌。"
-            }
         }
     }
 }
@@ -53,15 +48,29 @@ impl Code {
 pub struct Failure {
     pub code: Code,
     pub detail: String,
+    /// 可选的大标题。静态文案里写不进端口号，而「哪个端口被谁占了」正是
+    /// 这类故障唯一有用的信息，所以允许调用点改标题。
+    pub title: Option<String>,
 }
 
 impl Failure {
     pub fn new(code: Code, detail: impl Into<String>) -> Self {
-        Self { code, detail: detail.into() }
+        Self { code, detail: detail.into(), title: None }
     }
 
     pub fn code_only(code: Code) -> Self {
-        Self { code, detail: String::new() }
+        Self { code, detail: String::new(), title: None }
+    }
+
+    /// 换掉错误页的 h1（默认用 `Code::message()`）
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    /// 错误页上要显示的大标题
+    pub fn heading(&self) -> &str {
+        self.title.as_deref().unwrap_or_else(|| self.code.message())
     }
 }
 

@@ -1,12 +1,17 @@
-//! 端口：挑空闲端口、认领本 App 遗留的 dsh、回收进程组。
+//! 端口：认领本 App 遗留的 dsh、报出占用者、回收进程组。
 //!
 //! 认领只认数据目录里的 `dsh.pid` + `dsh.port` 这一对记录：记录的 pid 还活着、
 //! 且 lsof 显示正是它在监听目标端口，才敢杀。命令行判定（旧 `is_our_dsh`）已删：
 //! 正常的 `dsh web` argv 里没有可依赖的标记，既会漏认自己的旧进程（端口上漂），
 //! 又会误杀用户手动起的同款进程。
 //!
-//! 局限（有意接受）：记录文件损坏 / 只写成一个时宁可不回收——端口被自己上次的
-//! dsh 占着时下一次启动会顺延端口，`dsh.pid`/`dsh.port` 下次 spawn 时被覆写。
+//! **被占就报错，绝不顺延**：反向代理/隧道（frpc 的 `d-site`）写死了「域名 →
+//! 本机端口」，壳自己换一个端口等于把公网地址掐断，而且用户看不出发生了什么
+//! （2026-12-27 那次就是这样：壳顺延到 3081，frpc 还对着 3080，公网一直 503）。
+//! 所以端口选择只有「首选端口」这一个答案，占用者是谁由 `busy_detail` 报出来。
+//!
+//! 局限（有意接受）：记录文件损坏 / 只写成一个时宁可不回收——那时端口被自己上次
+//! 的 dsh 占着，报错页会写明「被 dsh 占用」，用户自己结束它即可。
 
 use std::process::{Command, Stdio};
 
@@ -62,6 +67,70 @@ fn why_not_ours(port: u16) -> String {
         }
         Some((pid, _)) => format!("记录 pid={pid} 与监听者不符"),
     }
+}
+
+/// 端口被占时给错误页看的一句话：**谁**占着、以及该怎么办。
+///
+/// 顺序是「能不能回收 → 占用者是谁 → 公网怎么走」，因为这三件事决定了用户
+/// 下一步该点重试、还是该去结束那个进程、还是该改 frpc 的 `localPort`。
+pub fn busy_detail(port: u16, public_url: Option<&str>) -> String {
+    let mut lines = vec![detail_owner(port)];
+    match public_url {
+        Some(_url) => lines.push(format!(
+            "隧道/反向代理通常也写在 {port} 上（例如 frpc 的 localPort），\
+             本机换端口公网就打不开了，所以这里不会自动顺延。"
+        )),
+        None => lines.push(
+            "这个端口是启动时定下的（DSH_X_PORT > remote.json 的 port > 默认 3080），\
+             本机不会自动换端口。"
+                .into(),
+        ),
+    }
+    lines.push(format!(
+        "结束占用 {port} 的进程，或把它换到别的端口，再点重试。"
+    ));
+    lines.join("\n")
+}
+
+/// 占用者的身份：本 App 遗留的 dsh 与其他进程分开说，处置方式完全不同。
+fn detail_owner(port: u16) -> String {
+    if let Some(pid) = recorded_owner_on(port) {
+        return format!(
+            "端口 {port} 被本 App 上一次拉起的 dsh 占着（pid={pid}），\
+             但它没能在回收窗口内退出。"
+        );
+    }
+    match port_listeners(port).first().copied() {
+        Some(pid) => format!(
+            "端口 {port} 被进程 {pid}{}占用（{}）。",
+            command_of(pid)
+                .map(|c| format!("（{c}）"))
+                .unwrap_or_default(),
+            why_not_ours(port)
+        ),
+        None => format!(
+            "端口 {port} 已被占用，但查不到监听者（{}）。",
+            why_not_ours(port)
+        ),
+    }
+}
+
+/// 进程的可读命令行（lsof 之外的第二次查询；拿不到就只说 pid）。
+fn command_of(pid: i32) -> Option<String> {
+    let out = Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    // 错误页只有 520px 宽，长命令行截断，够认出是哪个进程就行
+    const MAX: usize = 96;
+    Some(match text.char_indices().nth(MAX) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
+    })
 }
 
 /// 回收本 App 遗留的 dsh：杀进程组并等端口真正释放。
@@ -131,30 +200,6 @@ fn port_listeners(port: u16) -> Vec<i32> {
         .split_whitespace()
         .filter_map(|p| p.parse().ok())
         .collect()
-}
-
-/// 纯选择逻辑：在 `preferred+1..=preferred+40` 里找第一个空闲端口。
-/// 抽出来是为了不绑真实监听也能单测（`pick_port` 只负责探测与日志）。
-fn scan_free(preferred: u16, free: impl Fn(u16) -> bool) -> Option<u16> {
-    let last = preferred.saturating_add(40);
-    (preferred.saturating_add(1)..=last).find(|&p| free(p))
-}
-
-/// 找一个空闲端口：优先用期望值，被占就顺序往上找，最后退回系统分配的临时端口。
-pub fn pick_port(preferred: u16) -> u16 {
-    if is_free(preferred) {
-        return preferred;
-    }
-    if let Some(p) = scan_free(preferred, is_free) {
-        eprintln!("[DSH X] 端口 {preferred} 已被占用，改用 {p}");
-        return p;
-    }
-    let p = ephemeral_port();
-    eprintln!(
-        "[DSH X] 端口 {preferred}~{} 都不可用，改用临时端口 {p}",
-        preferred.saturating_add(40)
-    );
-    p
 }
 
 pub fn is_free(port: u16) -> bool {
@@ -256,10 +301,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scans_at_most_forty_up() {
-        assert_eq!(scan_free(100, |_| false), None);
-        assert_eq!(scan_free(100, |p| p == 140), Some(140));
-        assert_eq!(scan_free(100, |p| p == 141), None);
-        assert_eq!(scan_free(100, |p| p > 100 && p % 7 == 0), Some(105));
+    fn busy_detail_names_the_port_and_the_public_url() {
+        // 公网地址在场时要说清「隧道指向这个端口，所以不顺延」
+        let with_url = busy_detail(3080, Some("https://d.xfeng.cc"));
+        assert!(with_url.contains("3080"), "{with_url}");
+        assert!(with_url.contains("隧道"), "{with_url}");
+        assert!(with_url.contains("不会自动顺延"), "{with_url}");
+
+        // 没有公网地址时换成「端口是启动时定下的」，同样不许提顺从
+        let local = busy_detail(3080, None);
+        assert!(local.contains("DSH_X_PORT"), "{local}");
+        assert!(!local.contains("隧道"), "{local}");
+
+        // 两种都要有可执行的下一步
+        for text in [with_url, local] {
+            assert!(text.contains("重试"), "{text}");
+        }
+    }
+
+    #[test]
+    fn command_of_truncates_long_lines() {
+        // 自己的命令行一定拿得到，且不超过上限（截断后仍带省略号）
+        let me = std::process::id() as i32;
+        let line = command_of(me).expect("ps 应能读到自己");
+        assert!(!line.is_empty());
+        assert!(line.chars().count() <= 97, "{}", line.chars().count());
+        // 不存在的 pid 不许 panic
+        assert_eq!(command_of(-1), None);
     }
 }
