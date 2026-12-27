@@ -74,7 +74,7 @@ dsh --profile web --port 3080 \
 
 ## 发布到 npm
 
-已发布：`dshx-auth-gate@0.1.0`（npmjs 为源，npmmirror 镜像同步）。
+已发布：`dshx-auth-gate@0.1.1`（npmjs 为源，npmmirror 镜像同步）。
 
 ```sh
 # 改完代码后：先动版本号，同一版本号不能重复发布

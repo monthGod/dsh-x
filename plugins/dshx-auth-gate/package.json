@@ -1,6 +1,6 @@
 {
   "name": "dshx-auth-gate",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Account+password gate in front of DSH web: 30-day sliding session, and silent re-mint of the official launch-token cookie so the browser never asks again.",
   "type": "module",
   "main": "lib/index.js",
