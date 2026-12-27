@@ -18,6 +18,30 @@
 //! 解析成 `file:///…/dsh-deepseek-chat`，而 ESM 不支持目录导入
 //! （`ERR_UNSUPPORTED_DIR_IMPORT`）。走 profile 安装才能保留 bundle 语义
 //! （`dsh.bundle.patch` 宿主半 + `dsh.client` 客户端半两处都要生效）。
+//!
+//! 落在 profile 里的形态（0.5.4 起）：
+//!
+//! ```text
+//! <profile>/dshx-embed/<name>/          ← 真身（我们放的副本 + 指纹标记）
+//! <profile>/node_modules/<name> -> ../dshx-embed/<name>
+//! <profile>/package.json  dependencies: { "<name>": "link:./dshx-embed/<name>" }
+//! ```
+//!
+//! 为什么要这一层链接，而不是像 0.5.0–0.5.2 那样直接落在 `node_modules/<name>`：
+//!
+//! - 只要 `dependencies` 里有这个键，pnpm 就认为它归自己管。写成
+//!   `link:./node_modules/<name>`（指向自己）会让 pnpm 在 `linkDirectDepsOfProject`
+//!   阶段把目录移进 `node_modules/.ignored` 并删掉 → dsh 报
+//!   `cannot resolve profile bundle`。
+//! - 于是 0.5.3 干脆不写 `dependencies` 条目，目录是保住了，但插件管理界面的
+//!   `installed` 标记**只**看 `dependencies` 的键（`dsh-plugin-manager` 的
+//!   `readBundles`：`const installed = dependencies.includes(name)`），于是这一行
+//!   从「插件」界面消失。
+//! - `link:` 指向 `node_modules` 以外的真实目录时是正常写法，pnpm 只建一条符号
+//!   链接，`add` / `remove` / `install` / `--frozen-lockfile` 全都保留它。
+//!
+//! 边界：链接被外部删掉时 `pnpm install` 不会重建（它认为「已经 up to date」），
+//! 所以每次启动都由这里自己补链接——`ensure_plugin` 本来就每次启动都跑。
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +50,9 @@ pub const BUNDLES: &[&str] = &["dsh-deepseek-chat", "dshx-auth-gate"];
 
 /// 标记文件：只有 App 装进去的副本才有，用来认出"这份是我们放的"。
 const MARKER: &str = ".dshx-embed.json";
+
+/// profile 内自留的插件目录（在 `node_modules` 之外，pnpm 不接管它）。
+const PAYLOAD_DIR: &str = "dshx-embed";
 
 /// app 包内的内置插件目录：`Contents/Resources/embed/dsh-deepseek-chat`
 pub fn embed_dir(name: &str) -> Option<PathBuf> {
@@ -77,9 +104,45 @@ pub fn installed(profile_dir: &Path, name: &str) -> bool {
         .is_file()
 }
 
+/// 内置插件的真身目录：`<profile>/dshx-embed/<name>`（在 `node_modules` 之外）。
+fn payload_dir(profile_dir: &Path, name: &str) -> PathBuf {
+    profile_dir.join(PAYLOAD_DIR).join(name)
+}
+
+/// `node_modules/<name>` 该指向的位置（相对链接，profile 整个搬走也不坏）。
+fn link_target(name: &str) -> PathBuf {
+    Path::new("..").join(PAYLOAD_DIR).join(name)
+}
+
+/// 写进 `dependencies` 的值。
+fn link_spec(name: &str) -> String {
+    format!("link:./{PAYLOAD_DIR}/{name}")
+}
+
+/// 这个 bundle 是不是用我们自己的「真身 + 链接」布局。
+///
+/// 只有当 `dependencies` 里**没有**这个键、或者写的是我们自己的写法时才用这套
+/// 布局。用户自己 `dsh plugin add <name>@<版本>` 装出来的（版本号 / registry
+/// 写法）交给 pnpm 管：那时改写成 `link:` 等于把用户的安装悄悄换成我们的副本。
+fn use_payload_layout(profile_dir: &Path, name: &str) -> bool {
+    let spec = std::fs::read_to_string(profile_dir.join("package.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("dependencies")
+                .and_then(|d| d.get(name))
+                .and_then(|s| s.as_str())
+                .map(String::from)
+        });
+    match spec {
+        None => true,
+        Some(spec) => is_self_link(&spec, name) || spec.trim() == link_spec(name),
+    }
+}
+
 /// 确保 profile 里有内置插件。返回 `true` 表示这次真的装进去了。
 ///
-/// 不调 pnpm：直接落盘到 node_modules。插件自带的 `node_modules/zod`
+/// 不调 pnpm：自己落盘 + 自己建链接。插件自带的 `node_modules/zod`
 /// 一起搬过去，Node 从插件目录往上找就能命中，不需要 profile 顶层有 zod。
 pub fn ensure_plugin(profile_dir: &Path, name: &str) -> Result<bool, String> {
     let Some(src) = embed_dir(name) else {
@@ -94,15 +157,27 @@ pub fn ensure_plugin(profile_dir: &Path, name: &str) -> Result<bool, String> {
     // 我们落盘的实体目录就跟着没了。
     repair_hoisted_locations(profile_dir, name);
 
-    let dest = profile_dir.join("node_modules").join(name);
+    let managed = use_payload_layout(profile_dir, name);
+    let dest = if managed {
+        let dest = payload_dir(profile_dir, name);
+        // 0.5.3 及以前把实体直接放在 node_modules 里，这里顺手接管过来
+        adopt_legacy_install(profile_dir, name, &dest)?;
+        dest
+    } else {
+        profile_dir.join("node_modules").join(name)
+    };
 
-    if installed(profile_dir, name) {
+    let mut install = !dest.join("package.json").is_file();
+    if !install {
         let want = fingerprint(&src).ok_or("算不出内置插件指纹")?;
         match read_marker(&dest).as_deref() {
             // 同一份内容：不重复装（重复加载会得到两个插件实例）
-            Some(have) if have == want => return Ok(false),
+            Some(have) if have == want => {}
             // 我们自己之前放的旧副本：换成包里这份
-            Some(_) => eprintln!("[DSH X] 内置插件: profile 里是旧副本，替换为包内版本"),
+            Some(_) => {
+                eprintln!("[DSH X] 内置插件: profile 里是旧副本，替换为包内版本");
+                install = true;
+            }
             // 外部安装的（dsh plugin install）：只有不比包里新才接管
             None => {
                 let have = read_version(&dest);
@@ -111,59 +186,27 @@ pub fn ensure_plugin(profile_dir: &Path, name: &str) -> Result<bool, String> {
                     eprintln!(
                         "[DSH X] 内置插件: profile 里已装 {have}（比包内的 {want_v} 新），保留用户版本"
                     );
-                    return Ok(false);
+                } else {
+                    eprintln!("[DSH X] 内置插件: 用包内 {want_v} 取代 profile 里的 {have}");
+                    install = true;
                 }
-                eprintln!("[DSH X] 内置插件: 用包内 {want_v} 取代 profile 里的 {have}");
             }
         }
     }
 
-    // 先整份拷到暂存目录，再整体换上去：中途失败不会留下"半个插件"
-    let staging = profile_dir
-        .join("node_modules")
-        .join(format!(".dshx-staging-{name}"));
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging)
-            .map_err(|e| format!("清理暂存 {}: {e}", staging.display()))?;
+    if install {
+        install_copy(&src, &dest)?;
     }
-    copy_tree(&src, &staging).map_err(|e| format!("拷贝插件 {}: {e}", src.display()))?;
-    let stamp = fingerprint(&src).ok_or("算不出内置插件指纹")?;
-    let marker = serde_json::json!({ "fingerprint": stamp, "version": read_version(&src) });
-    std::fs::write(
-        staging.join(MARKER),
-        serde_json::to_string_pretty(&marker).unwrap_or_default() + "\n",
-    )
-    .map_err(|e| format!("写标记 {}: {e}", staging.display()))?;
 
-    // 旧目录整体挪开再删，避免"删到一半"留下残缺副本
-    let retired = profile_dir
-        .join("node_modules")
-        .join(format!(".dshx-retired-{name}"));
-    if retired.exists() {
-        let _ = std::fs::remove_dir_all(&retired);
+    if managed {
+        ensure_link(profile_dir, name)?;
     }
-    let had_old = dest.exists();
-    if had_old {
-        std::fs::rename(&dest, &retired)
-            .map_err(|e| format!("挪走旧副本 {}: {e}", dest.display()))?;
-    }
-    if let Err(e) = std::fs::rename(&staging, &dest) {
-        if had_old {
-            let _ = std::fs::rename(&retired, &dest);
-        }
-        return Err(format!("换上内置插件 {}: {e}", dest.display()));
-    }
-    let _ = std::fs::remove_dir_all(&retired);
 
     // 光有文件不会加载：还要进 profile 的 bundles 列表
-    if let Err(e) = register_bundle(profile_dir, name) {
-        // 注册失败只在新装时撤掉（替换的情况原副本已被覆盖，撤掉反而更糟）
-        if !had_old {
-            let _ = std::fs::remove_dir_all(&dest);
-        }
+    if let Err(e) = register_bundle(profile_dir, name, managed) {
         return Err(e);
     }
-    Ok(true)
+    Ok(install)
 }
 
 /// `spec` 是不是「指向 `node_modules/<name>` 自己」的写法。
@@ -367,8 +410,130 @@ fn collect_files(root: &Path, at: &Path, out: &mut Vec<(String, Vec<u8>)>) {
     }
 }
 
+/// 把 0.5.3 及以前直接放在 `node_modules/<name>` 的实体接管成真身目录。
+///
+/// 换布局只做一次：`node_modules/<name>` 是实体目录（不是链接）且真身目录还
+/// 不存在时，把实体整体搬到 `<profile>/dshx-embed/<name>`。搬完 `node_modules`
+/// 里那个位置就空了，后面 `ensure_link` 会补上符号链接。
+fn adopt_legacy_install(profile_dir: &Path, name: &str, dest: &Path) -> Result<(), String> {
+    let legacy = profile_dir.join("node_modules").join(name);
+    // 符号链接说明已经是新布局（或别人的安装），不动
+    if std::fs::symlink_metadata(&legacy).is_err() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(&legacy)
+        .map(|m| !m.is_dir())
+        .unwrap_or(true)
+    {
+        // 是链接或别的什么：不归我们搬
+        return Ok(());
+    }
+    if dest.join("package.json").is_file() {
+        // 真身已经在（上次搬到一半失败？），实体目录只是多余的一份
+        let _ = std::fs::remove_dir_all(&legacy);
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("建 {}: {e}", parent.display()))?;
+    }
+    match std::fs::rename(&legacy, dest) {
+        Ok(()) => {
+            eprintln!("[DSH X] 内置插件: 把 {name} 搬到 {PAYLOAD_DIR}/ 并改走符号链接");
+            Ok(())
+        }
+        // 跨设备等搬不动的情况：退回"拷一份再删"
+        Err(_) => {
+            let staging = dest.with_file_name(format!(".{name}.dshx-adopt"));
+            let _ = std::fs::remove_dir_all(&staging);
+            copy_tree(&legacy, &staging)
+                .map_err(|e| format!("接管旧副本 {}: {e}", legacy.display()))?;
+            let _ = std::fs::remove_dir_all(dest);
+            std::fs::rename(&staging, dest)
+                .map_err(|e| format!("接管旧副本 {}: {e}", dest.display()))?;
+            let _ = std::fs::remove_dir_all(&legacy);
+            eprintln!("[DSH X] 内置插件: 把 {name} 搬到 {PAYLOAD_DIR}/ 并改走符号链接");
+            Ok(())
+        }
+    }
+}
+
+/// 整份拷到暂存目录再整体换上去：中途失败不会留下"半个插件"。
+fn install_copy(src: &Path, dest: &Path) -> Result<(), String> {
+    let parent = dest.parent().ok_or("目标目录没有父目录")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("建 {}: {e}", parent.display()))?;
+    let staging = parent.join(format!(
+        ".dshx-staging-{}",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging)
+            .map_err(|e| format!("清理暂存 {}: {e}", staging.display()))?;
+    }
+    copy_tree(src, &staging).map_err(|e| format!("拷贝插件 {}: {e}", src.display()))?;
+    let stamp = fingerprint(src).ok_or("算不出内置插件指纹")?;
+    let marker = serde_json::json!({ "fingerprint": stamp, "version": read_version(src) });
+    std::fs::write(
+        staging.join(MARKER),
+        serde_json::to_string_pretty(&marker).unwrap_or_default() + "\n",
+    )
+    .map_err(|e| format!("写标记 {}: {e}", staging.display()))?;
+
+    // 旧目录整体挪开再删，避免"删到一半"留下残缺副本
+    let retired = parent.join(format!(
+        ".dshx-retired-{}",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let _ = std::fs::remove_dir_all(&retired);
+    let had_old = dest.exists();
+    if had_old {
+        std::fs::rename(dest, &retired)
+            .map_err(|e| format!("挪走旧副本 {}: {e}", dest.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&staging, dest) {
+        if had_old {
+            let _ = std::fs::rename(&retired, dest);
+        }
+        return Err(format!("换上内置插件 {}: {e}", dest.display()));
+    }
+    let _ = std::fs::remove_dir_all(&retired);
+    Ok(())
+}
+
+/// 让 `node_modules/<name>` 指向真身目录。
+///
+/// 链接被外部删掉时 `pnpm install` 不会重建（它认为「已经 up to date」），所以
+/// 每次启动都补一次。已经不是我们这条链接（用户自己装的实体目录 / 别的目标）
+/// 就不动。
+fn ensure_link(profile_dir: &Path, name: &str) -> Result<(), String> {
+    let link = profile_dir.join("node_modules").join(name);
+    let want = link_target(name);
+    if let Ok(meta) = std::fs::symlink_metadata(&link) {
+        if meta.file_type().is_symlink() {
+            if std::fs::read_link(&link).map(|p| p == want).unwrap_or(false) {
+                return Ok(());
+            }
+            // 指向别处的链接：不是我们摆的，不猜
+            return Ok(());
+        }
+        // 实体目录：上面 adopt_legacy_install 已经搬走了；还留着说明搬不动，
+        // 那就让实体继续用，不硬改成链接
+        return Ok(());
+    }
+    if let Some(parent) = link.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("建 {}: {e}", parent.display()))?;
+    }
+    std::os::unix::fs::symlink(&want, &link)
+        .map_err(|e| format!("建链接 {}: {e}", link.display()))?;
+    Ok(())
+}
+
 /// 把某个内置 bundle 写进 profile package.json 的 dependencies + bundles。
-fn register_bundle(profile_dir: &Path, name: &str) -> Result<(), String> {
+///
+/// `managed` 为真时 dependencies 里写 `link:./dshx-embed/<name>`（我们自己维护
+/// 的布局）；为假时保留用户自己的依赖写法，只登记 bundles。
+fn register_bundle(profile_dir: &Path, name: &str, managed: bool) -> Result<(), String> {
     let path = profile_dir.join("package.json");
     let text = std::fs::read_to_string(&path).map_err(|e| format!("读 {}: {e}", path.display()))?;
     let mut root: serde_json::Value =
@@ -378,23 +543,30 @@ fn register_bundle(profile_dir: &Path, name: &str) -> Result<(), String> {
         return Err("package.json 不是对象".into());
     };
 
-    // dependencies：只保留「指向 npm 上同名版本」的写法。
+    // dependencies：这个键决定插件管理界面的 `installed` 标记
+    // （`dsh-plugin-manager` 的 `readBundles`：`const installed = dependencies.includes(name)`），
+    // 所以**必须**有；但不能写自指 link。
     //
-    // 早先这里写的是 `link:./node_modules/<name>`（自指 link）。那会让 pnpm 在
-    // 下一次 `dsh plugin ...`（= profile 里的 `pnpm install`）时，把
-    // `node_modules/<name>` 当成「该在别处的链接目标」移进 `.ignored` 并删掉，
-    // 随后 dsh 启动报 `cannot resolve profile bundle "<name>"`。实体目录本身
-    // 不带 dependencies 条目 pnpm 是不动的，所以这里的正确做法是：有这个
-    // 自指 link 就删掉，其余形态（用户自己装的版本号/registry 写法）原样留着。
+    // - 0.5.0–0.5.2 写的是 `link:./node_modules/<name>`（指向自己），pnpm 在
+    //   `linkDirectDepsOfProject` 阶段把目录移进 `.ignored` 并删掉，dsh 随即报
+    //   `cannot resolve profile bundle "<name>"`。
+    // - 0.5.3 干脆不写这个键，目录是保住了，但「插件」界面里这一行消失。
+    // - 现在写 `link:./dshx-embed/<name>`：指向 `node_modules` 之外的实体目录，
+    //   pnpm 只建一条符号链接，`add` / `remove` / `install` 后都保留。
     let deps = obj
         .entry("dependencies")
         .or_insert_with(|| serde_json::json!({}));
     if let Some(deps) = deps.as_object_mut() {
-        let poisoned = deps
-            .get(name)
-            .and_then(|v| v.as_str())
+        let current = deps.get(name).and_then(|v| v.as_str()).map(String::from);
+        let ours = current
+            .as_deref()
             .is_some_and(|spec| is_self_link(spec, name));
-        if poisoned {
+        if managed {
+            // 自指 link 一律改写成新写法；用户自己的版本号写法不覆盖
+            if current.is_none() || ours {
+                deps.insert(name.to_string(), serde_json::Value::String(link_spec(name)));
+            }
+        } else if ours {
             deps.remove(name);
         }
     }
@@ -635,6 +807,152 @@ mod tests {
         let zeta = text.find("\"zeta\"").unwrap();
         let alpha = text.find("\"alpha\"").unwrap();
         assert!(zeta < alpha, "原有键顺序要保持：\n{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 造一个「真身目录 + 链接」的 profile，返回 profile 目录。
+    fn payload_profile(tag: &str, name: &str) -> PathBuf {
+        let dir = scratch(tag);
+        let body = dir.join(PAYLOAD_DIR).join(name);
+        std::fs::create_dir_all(body.join("lib")).unwrap();
+        std::fs::write(body.join("package.json"), r#"{"name":"x","version":"0.2.4"}"#).unwrap();
+        std::fs::write(body.join("lib/index.js"), "export const name = 'x';\n").unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(link_target(name), dir.join("node_modules").join(name)).unwrap();
+        write_manifest(&dir, r#"{"name":"web"}"#);
+        dir
+    }
+
+    #[test]
+    fn the_link_spec_points_outside_node_modules() {
+        // 只要写回 node_modules 自己，pnpm 就会把目录删掉
+        assert_eq!(link_spec("foo"), "link:./dshx-embed/foo");
+        assert!(!is_self_link(&link_spec("foo"), "foo"));
+        assert_eq!(
+            link_target("foo"),
+            Path::new("..").join("dshx-embed").join("foo")
+        );
+    }
+
+    #[test]
+    fn payload_layout_is_used_unless_the_user_installed_a_version() {
+        let dir = scratch("layout");
+        // 没有 dependencies 键：归我们管
+        write_manifest(&dir, r#"{"name":"web"}"#);
+        assert!(use_payload_layout(&dir, "foo"));
+        // 我们自己的写法：继续管
+        write_manifest(&dir, r#"{"dependencies":{"foo":"link:./dshx-embed/foo"}}"#);
+        assert!(use_payload_layout(&dir, "foo"));
+        // 旧的自指写法：接管并改写
+        write_manifest(&dir, r#"{"dependencies":{"foo":"link:./node_modules/foo"}}"#);
+        assert!(use_payload_layout(&dir, "foo"));
+        // 用户自己装的版本：放手
+        write_manifest(&dir, r#"{"dependencies":{"foo":"0.2.4"}}"#);
+        assert!(!use_payload_layout(&dir, "foo"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_legacy_entity_is_adopted_into_the_payload_dir() {
+        let dir = scratch("adopt");
+        let legacy = dir.join("node_modules").join("foo");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("package.json"), r#"{"version":"0.1.0"}"#).unwrap();
+        std::fs::write(legacy.join(MARKER), r#"{"fingerprint":"old"}"#).unwrap();
+        let dest = payload_dir(&dir, "foo");
+
+        adopt_legacy_install(&dir, "foo", &dest).unwrap();
+        assert!(dest.join("package.json").is_file(), "真身要搬到 payload 目录");
+        assert!(dest.join(MARKER).is_file(), "指纹标记要跟着搬");
+        assert!(
+            std::fs::symlink_metadata(&legacy).is_err(),
+            "旧的实体位置要腾空，好让链接上去"
+        );
+        // 幂等：再调一次什么都不做
+        adopt_legacy_install(&dir, "foo", &dest).unwrap();
+        assert!(dest.join("package.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopt_leaves_a_foreign_symlink_alone() {
+        let dir = scratch("adopt-link");
+        let nm = dir.join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere/foo")).unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("..").join("elsewhere").join("foo"),
+            nm.join("foo"),
+        )
+        .unwrap();
+        let dest = payload_dir(&dir, "foo");
+        adopt_legacy_install(&dir, "foo", &dest).unwrap();
+        assert!(!dest.exists(), "别人的链接不该被搬进我们的目录");
+        assert!(nm.join("foo").exists(), "别人的链接也不该被删");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_link_is_created_once_and_left_alone_afterwards() {
+        let dir = payload_profile("link", "foo");
+        let link = dir.join("node_modules").join("foo");
+        assert!(link.join("package.json").is_file(), "链接要能透过它读到包");
+        ensure_link(&dir, "foo").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), link_target("foo"));
+        // 别人的链接不动
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere/bar")).unwrap();
+        std::os::unix::fs::symlink(
+            Path::new("..").join("elsewhere").join("bar"),
+            dir.join("node_modules").join("bar"),
+        )
+        .unwrap();
+        ensure_link(&dir, "bar").unwrap();
+        assert_eq!(
+            std::fs::read_link(dir.join("node_modules").join("bar")).unwrap(),
+            Path::new("..").join("elsewhere").join("bar")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registering_a_managed_bundle_writes_the_link_spec() {
+        let dir = payload_profile("register", "foo");
+        register_bundle(&dir, "foo", true).unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(root["dependencies"]["foo"], "link:./dshx-embed/foo");
+        assert_eq!(root["dsh"]["profile"]["bundles"][0], "foo");
+        // 幂等：重复注册不改内容
+        register_bundle(&dir, "foo", true).unwrap();
+        let again: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(again["dsh"]["profile"]["bundles"].as_array().unwrap().len(), 1);
+        // 旧的自指写法被改写，不是删掉
+        write_manifest(&dir, r#"{"dependencies":{"foo":"link:./node_modules/foo"}}"#);
+        register_bundle(&dir, "foo", true).unwrap();
+        let fixed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(fixed["dependencies"]["foo"], "link:./dshx-embed/foo");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_user_installed_version_is_not_rewritten() {
+        let dir = scratch("user-dep");
+        write_manifest(
+            &dir,
+            r#"{"dependencies":{"foo":"^0.3.0"},"dsh":{"profile":{"bundles":[]}}}"#,
+        );
+        register_bundle(&dir, "foo", false).unwrap();
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(root["dependencies"]["foo"], "^0.3.0");
+        assert_eq!(root["dsh"]["profile"]["bundles"][0], "foo");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

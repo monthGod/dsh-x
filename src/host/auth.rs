@@ -177,6 +177,7 @@ mod tests {
     }
 
     fn one_shot(status: u16) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::Read;
         use std::net::TcpListener;
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -184,7 +185,20 @@ mod tests {
             // probe 与 needs_auth 各连一次，都要应答
             for _ in 0..2 {
                 let (mut s, _) = listener.accept().unwrap();
-                let resp = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
+                // 先把请求读干净再回。不读就 close 时接收缓冲区里还有未读字节，
+                // 内核会发 RST 而不是 FIN，响应可能被一起丢掉（表现为
+                // `needs_auth` 偶发返回 false）。读到空行或超时为止。
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 1024];
+                let mut seen = Vec::new();
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let resp =
+                    format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 let _ = s.write_all(resp.as_bytes());
             }
         });

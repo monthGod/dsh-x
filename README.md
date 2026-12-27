@@ -162,7 +162,9 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 
 壳对 `~/.dsh` 的读只有两处：`cua/feed.rs`（只读 attachment 对象字节——事件本身由页面
 插件送来）、`cua/helper.rs`（只在 `profiles/*/cordis.patch.yml` 里找 helper 路径，用来指路）。
-写只有一处：`host/embed.rs`（内置插件装进 `profiles/web/node_modules` 并登记 `package.json`）。
+写只有一处：`host/embed.rs`（内置插件装进 `profiles/web/dshx-embed/<名字>`，在
+`node_modules/<名字>` 建一条相对符号链接，并在 `package.json` 的 `dependencies` +
+`dsh.profile.bundles` 各登记一条）。
 
 ---
 
@@ -254,11 +256,12 @@ settle 时出现。
 open "target/dist/DSH X.app"
 ```
 
-- 产出 `target/dist/DSH X.app`：`CFBundleIdentifier=dev.dshx.shell`，版本 0.5.3，
+- 产出 `target/dist/DSH X.app`：`CFBundleIdentifier=dev.dshx.shell`，版本 0.5.4，
   `LSMinimumSystemVersion=12.0`，`LSEnvironment` 里带 `DSH_X_FROM_BUNDLE=1`。
 - **默认内置插件**（`EMBED=1`）：两个 bundle 各拷一份运行时文件进
-  `Contents/Resources/embed/`，首次启动装进 `~/.dsh/profiles/web/node_modules` 并登记
-  `package.json`：
+  `Contents/Resources/embed/`，首次启动装进 `~/.dsh/profiles/web` 并登记
+  `package.json`（真身放 `dshx-embed/<名字>`，`node_modules/<名字>` 是指过去的相对
+  符号链接，`dependencies` 里写 `link:./dshx-embed/<名字>`）：
   - `dsh-deepseek-chat`：聊天页插件（去掉 `src/`、`v3/`、`*.d.ts`、`*.map` 等）；
   - `dshx-auth-gate`：账号密码门（`lib/` + `bin/` + `cordis.patch.yml`）。**装进去不等于
     启用**：没有任何账号时它自己直通（见 §7.4），不会把人锁在自己窗口外。
@@ -440,7 +443,7 @@ open "target/dist/DSH X.app"
 | 休眠 = `about:blank` + **SIGKILL 页面进程** | 只清 bfcache/换 `about:blank` 只把脏页压缩换出，footprint 仍 400MB+；只有杀进程真的把物理内存还给系统。休眠时**不加载占位页**：窗口藏着，用户看不到，加载只会多一个渲染进程 |
 | 菜单事件单消费者 | `muda::MenuEvent` 是全局通道，多个消费者会互相抢事件（表现为托盘菜单点不动） |
 | 内置插件不用 `--patch` | patch 里写 `name: ./dsh-deepseek-chat` 会被解析成 `file:///…` 目录 URL，ESM 不支持目录导入；而且会丢掉 bundle 语义（`dsh.bundle.patch` / `dsh.client`）。改为直接装进 profile 的 `node_modules` 并登记 `package.json` |
-| 内置插件**不写** `dependencies` 条目 | 早先登记成 `link:./node_modules/<名字>`（自指 link），pnpm 在 `linkDirectDepsOfProject` 阶段会判定目标「该在别处」，把实体目录移进 `.ignored` 并删掉，随后 dsh 启动报 `cannot resolve profile bundle "<名字>"`。实体目录只要不声明成依赖，pnpm 的 `install` / `install --frozen-lockfile` / `add` / `remove` 都不会碰它。另有一条同类坑：`node_modules/.modules.yaml` 里残留的 `hoistedLocations` 记录会让 pnpm 重建整个 `node_modules`，`host/embed.rs` 的 `repair_manifest` / `repair_hoisted_locations` 每次启动都会把这两种毒记录清掉 |
+| 内置插件落 `dshx-embed/` + `node_modules` 里一条链接 + `dependencies: link:./dshx-embed/<名字>` | 三步缺一不可。① `dependencies` 必须**有**这个键：插件管理界面的「已安装」标记就是 `Object.keys(dependencies)` 算的（`dsh-plugin-manager` 的 `readBundles`），不写的话插件行会从「插件」界面消失。② 值不能指向 `node_modules` 自己：`link:./node_modules/<名字>` 是自指 link，pnpm 在 `linkDirectDepsOfProject` 阶段把实体目录移进 `.ignored` 并删掉，dsh 随即报 `cannot resolve profile bundle "<名字>"`。③ 指向 `node_modules` 之外的真实目录才是 pnpm 认识的正常写法，`install` / `install --frozen-lockfile` / `add` / `remove` 全都不动它。链接被外部删掉时 pnpm 不重建（`Already up to date`），所以每次启动 `ensure_plugin` 都自己补一次。旧版本直接躺在 `node_modules` 里的实体目录会被 `adopt_legacy_install` 搬到 `dshx-embed/`。另有一条同类坑：`node_modules/.modules.yaml` 里残留的 `hoistedLocations` 记录会让 pnpm 重建整个 `node_modules`，`repair_manifest` / `repair_hoisted_locations` 每次启动都会把这两种毒记录清掉 |
 | 休眠/唤醒只做两态 | 用户明确不需要「关了壳还让服务器活着」；定时停 dsh 是多余状态机，已删 |
 | 拖文件夹走「加工作区」，不接 `__DSH_HOST_PATHS__` | Web 端本来就有桌面版钩子（`globalThis.__DSH_HOST_PATHS__.pathFor(file)`），接上后拖文件夹会变成输入框里的**文件夹引用条**，不是「添加工作区」。两条语义互斥，按需求选前者；接钩子这件事留给「拖文件变成 @ 引用」的单独需求 |
 

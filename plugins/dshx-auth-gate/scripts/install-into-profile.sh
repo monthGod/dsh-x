@@ -7,12 +7,20 @@
 #
 # A bundle must be resolvable as a package: a `file:` or directory name in the
 # profile's package.json would surface as a file:// directory import, which ESM
-# refuses. So the package is copied (or symlinked) into the profile's
-# node_modules and registered in `dsh.profile.bundles`. Note it is deliberately
-# *not* declared in `dependencies`: a `link:./node_modules/<self>` entry makes
-# pnpm move the directory into node_modules/.ignored and delete it on the next
-# `dsh plugin ...` run, after which boot fails with
-# `cannot resolve profile bundle "dshx-auth-gate"`.
+# refuses. So the package lands in the profile and is registered in
+# `dsh.profile.bundles`. Layout (same one the App itself uses):
+#
+#   <profile>/dshx-embed/dshx-auth-gate/           the real copy
+#   <profile>/node_modules/dshx-auth-gate -> ../dshx-embed/dshx-auth-gate
+#   <profile>/package.json  dependencies: {"dshx-auth-gate": "link:./dshx-embed/dshx-auth-gate"}
+#
+# Both halves of that matter:
+#   - the `dependencies` key is what makes the plugin show up in the plugin
+#     manager UI (`installed` is decided by `Object.keys(dependencies)`);
+#   - the target must live *outside* node_modules. `link:./node_modules/<self>`
+#     points at its own location, and pnpm resolves that by moving the directory
+#     into node_modules/.ignored and deleting it on the next `dsh plugin ...`
+#     run, after which boot fails with `cannot resolve profile bundle`.
 set -eu
 
 PROFILE=web
@@ -31,6 +39,7 @@ done
 
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 PROFILE_DIR=$DSH_HOME/profiles/$PROFILE
+PAYLOAD=$PROFILE_DIR/dshx-embed/dshx-auth-gate
 TARGET=$PROFILE_DIR/node_modules/dshx-auth-gate
 
 if [ ! -d "$PROFILE_DIR" ]; then
@@ -38,19 +47,21 @@ if [ ! -d "$PROFILE_DIR" ]; then
   exit 1
 fi
 
-mkdir -p "$PROFILE_DIR/node_modules"
-rm -rf "$TARGET"
+mkdir -p "$PROFILE_DIR/node_modules" "$PROFILE_DIR/dshx-embed"
+rm -rf "$PAYLOAD" "$TARGET"
 if [ "$MODE" = link ]; then
-  ln -s "$HERE" "$TARGET"
-  echo "linked $TARGET -> $HERE"
+  ln -s "$HERE" "$PAYLOAD"
+  echo "linked $PAYLOAD -> $HERE"
 else
-  mkdir -p "$TARGET"
-  PAYLOAD="package.json cordis.patch.yml lib bin"
-  if [ -f "$HERE/README.md" ]; then PAYLOAD="$PAYLOAD README.md"; fi
-  # shellcheck disable=SC2086 # PAYLOAD is a deliberate list of paths
-  tar -C "$HERE" -cf - $PAYLOAD | tar -C "$TARGET" -xf -
-  echo "installed $TARGET"
+  mkdir -p "$PAYLOAD"
+  FILES="package.json cordis.patch.yml lib bin"
+  if [ -f "$HERE/README.md" ]; then FILES="$FILES README.md"; fi
+  # shellcheck disable=SC2086 # FILES is a deliberate list of paths
+  tar -C "$HERE" -cf - $FILES | tar -C "$PAYLOAD" -xf -
+  echo "installed $PAYLOAD"
 fi
+ln -s "../dshx-embed/dshx-auth-gate" "$TARGET"
+echo "linked $TARGET -> ../dshx-embed/dshx-auth-gate"
 
 PROFILE_DIR=$PROFILE_DIR node --input-type=module - <<'JS'
 import { readFileSync, writeFileSync, renameSync, chmodSync } from 'node:fs';
@@ -60,17 +71,23 @@ const dir = process.env.PROFILE_DIR;
 const file = join(dir, 'package.json');
 const manifest = JSON.parse(readFileSync(file, 'utf8'));
 
-// 不要把 `link:./node_modules/dshx-auth-gate` 写进 dependencies：那是个指向
-// 自己的 link，pnpm（= `dsh plugin add/remove` 背后跑的东西）在
-// `linkDirectDepsOfProject` 阶段会把实体目录移进 node_modules/.ignored 并删掉，
+// dependencies 里必须有这一条：插件管理界面的 `installed` 标记就是按它算的
+// （`dsh-plugin-manager` 的 `readBundles`：只取 Object.keys(dependencies)）。
+// 但值必须指向 node_modules 之外的真身目录——早期版本写的是
+// `link:./node_modules/dshx-auth-gate`（指向自己），pnpm 在
+// `linkDirectDepsOfProject` 阶段会把实体移进 node_modules/.ignored 并删掉，
 // 之后 dsh 启动就报 `cannot resolve profile bundle "dshx-auth-gate"`。
-//
-// 直接落盘的实体目录本身不带 dependencies 条目时，pnpm 是不动的（实测
-// install / install --frozen-lockfile / add / remove 四种操作都不碰），所以这里
-// 只顺手清掉早期版本可能留下的自指 link，不加新条目。
-const selfLink = 'link:./node_modules/dshx-auth-gate';
-if (manifest.dependencies && manifest.dependencies['dshx-auth-gate'] === selfLink) {
-  delete manifest.dependencies['dshx-auth-gate'];
+const linkSpec = 'link:./dshx-embed/dshx-auth-gate';
+manifest.dependencies ??= {};
+const current = manifest.dependencies['dshx-auth-gate'];
+const selfLinks = [
+  'link:./node_modules/dshx-auth-gate',
+  './node_modules/dshx-auth-gate',
+  'file:./node_modules/dshx-auth-gate',
+];
+// 用户自己 `dsh plugin add dshx-auth-gate@<版本>` 装的（版本号写法）不覆盖
+if (current === undefined || selfLinks.includes(current)) {
+  manifest.dependencies['dshx-auth-gate'] = linkSpec;
 }
 
 manifest.dsh ??= {};
