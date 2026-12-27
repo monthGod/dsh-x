@@ -74,6 +74,12 @@ pub fn remote_args(
     if let Some(url) = &remote.public_url {
         args.push("--public-url".into());
         args.push(url.clone());
+        // 公网地址的主机名必须进白名单，否则浏览器带着 d.xfeng.cc 的 Host
+        // 打进来会被 dsh 当「不受信任的 Host」拒掉。这里现算一遍，不指望
+        // 调用方先 normalize（界面保存路径给的就不是 normalize 过的值）。
+        if let Some(authority) = crate::host::remote::authority_of(url) {
+            push_trusted(&mut args, &authority);
+        }
     }
     for authority in &remote.trusted_hosts {
         push_trusted(&mut args, authority);
@@ -195,6 +201,29 @@ mod tests {
                 "d.xfeng.cc",
             ],
             "同一 authority 不重复，顺序是 host → public-url → 其余白名单"
+        );
+    }
+
+    /// 界面保存路径给的配置只含字面量（不带派生白名单），公网 authority
+    /// 也必须在命令行里出现，否则浏览器带公网 Host 打进来会被拒。
+    #[test]
+    fn public_url_is_trusted_even_without_derived_entry() {
+        let remote = Remote {
+            port: Some(3280),
+            public_url: Some("https://d.xfeng.cc".into()),
+            trusted_hosts: vec![],
+        };
+        let args = remote_args(3280, Some("127.0.0.1"), &remote);
+        assert_eq!(
+            args,
+            vec![
+                "--host",
+                "127.0.0.1",
+                "--public-url",
+                "https://d.xfeng.cc",
+                "--trusted-host",
+                "d.xfeng.cc",
+            ]
         );
     }
 }

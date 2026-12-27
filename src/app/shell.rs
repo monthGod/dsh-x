@@ -366,6 +366,8 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
         .with_initialization_script(crate::app::chrome::cua_script())
         // Electron <webview> 的替代：window.dshDesktop + 自定义元素
         .with_initialization_script(include_str!("../../assets/guest-bridge.js"))
+        // 远程访问配置弹层：FIFO 表单，菜单「工具 → 远程配置…」唤起
+        .with_initialization_script(include_str!("../../assets/js/remote-settings.js"))
         // 页面浮层监视器：设置对话框/弹出菜单和 guest 重叠时让 guest 让位。
         // 原生子视图永远盖在页面之上，不这么做对话框会被切掉一半（Electron
         // 里 <webview> 是 DOM 元素，z-index 天然能压住它）。
@@ -451,6 +453,11 @@ pub fn build_webview(window: &Window, cfg: &Config, proxy: EventLoopProxy<UserEv
                 if let Ok(n) = rest.trim().parse::<usize>() {
                     let _ = p_ipc.send_event(UserEvent::Busy(n));
                 }
+                return;
+            }
+            // 远程配置表单提交：payload 是 JSON，校验、落盘、重启都交给主循环
+            if let Some(rest) = body.strip_prefix("dshx:remote:save ") {
+                let _ = p_ipc.send_event(UserEvent::RemoteSave(rest.to_string()));
                 return;
             }
             if body.starts_with("dshx:bridge-ready") {

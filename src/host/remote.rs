@@ -44,6 +44,17 @@ impl Remote {
         remote.normalize()
     }
 
+    /// 环境变量是否正在覆盖文件（界面据此提示「你在表单里改的不生效」）
+    pub fn env_override() -> bool {
+        crate::support::env::opt("DSH_X_PUBLIC_URL").is_some()
+            || crate::support::env::opt("DSH_X_TRUSTED_HOSTS").is_some()
+    }
+
+    /// 只看文件里写了什么（界面编辑用：env 是调试用的临时覆盖，不该出现在表单里）
+    pub fn file() -> Self {
+        Self::from_file().cleaned()
+    }
+
     /// 只读文件，缺失或写坏都当作「没配置」，不影响启动
     fn from_file() -> Self {
         let Ok(text) = std::fs::read_to_string(Self::path()) else {
@@ -80,56 +91,111 @@ impl Remote {
         })
     }
 
-    /// 去空白、去空项、去重、去掉 URL 结尾的 `/`，并把公网 authority 补进白名单
-    pub fn normalize(mut self) -> Self {
+    /// 去空白、去空项、去重，并按文件里字面的值清理（不派生任何东西）
+    pub fn cleaned(mut self) -> Self {
         self.public_url = self
             .public_url
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty());
-
-        let mut hosts: Vec<String> = self
-            .trusted_hosts
-            .iter()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty())
-            .collect();
-        if let Some(authority) = self.public_url.as_deref().and_then(authority_of) {
-            hosts.push(authority);
-        }
-        hosts.dedup();
-        let mut seen = std::collections::HashSet::new();
-        hosts.retain(|h| seen.insert(h.clone()));
-        self.trusted_hosts = hosts;
+        self.trusted_hosts = clean_hosts(self.trusted_hosts);
         self
     }
 
-    /// 写一份带说明的空模板，已存在就不动（菜单「编辑远程配置」用）
+    /// 去空白、去空项、去重、去掉 URL 结尾的 `/`，并把公网 authority 补进白名单
+    pub fn normalize(mut self) -> Self {
+        self = self.cleaned();
+        if let Some(authority) = self.public_url.as_deref().and_then(authority_of) {
+            self.trusted_hosts.push(authority);
+            self.trusted_hosts = clean_hosts(self.trusted_hosts);
+        }
+        self
+    }
+
+    /// 写回文件：清理 → 校验 → 原子写。返回实际落盘的值（已清理）
+    ///
+    /// 校验失败只回原因、不落盘：界面拿这句中文直接显示在表单下面。
+    pub fn save(&self) -> Result<Self, String> {
+        let remote = self.clone().cleaned();
+        remote.validate()?;
+        crate::support::fsx::atomic_write(&Self::path(), remote.to_json().as_bytes(), None);
+        Ok(remote)
+    }
+
+    /// 界面提交的 JSON → 配置；JSON 坏掉也算校验失败
+    pub fn from_payload(json: &str) -> Result<Self, String> {
+        Self::from_json(json).ok_or_else(|| "配置不是合法的 JSON".to_string())
+    }
+
+    /// 字段级校验：只查「一定错」的东西，不替用户猜
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(url) = self.public_url.as_deref() {
+            let scheme_ok = url.starts_with("http://") || url.starts_with("https://");
+            if !scheme_ok {
+                return Err(format!("公网地址要以 http:// 或 https:// 开头（现在是 {url}）"));
+            }
+            match authority_of(url) {
+                Some(a) if !a.contains(char::is_whitespace) => {}
+                _ => return Err(format!("公网地址里没有可用的主机名（现在是 {url}）")),
+            }
+            if url.contains(['?', '#']) {
+                return Err("公网地址只填到域名（不要带 ? 或 #）".to_string());
+            }
+        }
+        for host in &self.trusted_hosts {
+            if host.contains("://") {
+                return Err(format!("受信地址不要带协议头，只填 host 或 host:端口（{host}）"));
+            }
+            if host.contains(['/', '?', '#']) || host.contains(char::is_whitespace) {
+                return Err(format!("受信地址里不能有空格、斜杠或问号（{host}）"));
+            }
+        }
+        Ok(())
+    }
+
+    /// 落盘用的正文：保留字段说明（JSON 没有注释，只能塞进 `_readme`）
+    pub fn to_json(&self) -> String {
+        let port = match self.port {
+            Some(p) => p.to_string(),
+            None => "null".to_string(),
+        };
+        let public_url = match self.public_url.as_deref() {
+            Some(u) => serde_json::Value::String(u.to_string()).to_string(),
+            None => "\"\"".to_string(),
+        };
+        let hosts = self
+            .trusted_hosts
+            .iter()
+            .map(|h| format!("    {}", serde_json::Value::String(h.clone())))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let hosts = if hosts.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[\n{hosts}\n  ]")
+        };
+        format!(
+            "{{\n  \"_readme\": [\n    \"port：固定本机监听端口（隧道转发要它），留空则用 3380 起顺延\",\n    \"publicUrl：浏览器实际访问的地址，例如 https://d.xfeng.cc\",\n    \"trustedHosts：额外放行的 authority（host 或 host:port），手机走局域网时把 http://192.168.1.5:3380 这类地址的 authority 也加进来\",\n    \"publicUrl 的 authority 会自动进 trustedHosts，不用重复写\",\n    \"这份文件由 App 的「工具 → 远程配置…」写入；手改也认，改完点「重新加载远程配置」\"\n  ],\n  \"port\": {port},\n  \"publicUrl\": {public_url},\n  \"trustedHosts\": {hosts}\n}}\n"
+        )
+    }
+
+    /// 写一份带说明的空模板，已存在就不动（「工具 → 打开配置文件…」的逃生口）
     pub fn ensure_file() -> PathBuf {
         let path = Self::path();
         if !path.is_file() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&path, TEMPLATE);
+            crate::support::fsx::atomic_write(&path, Self::default().to_json().as_bytes(), None);
         }
         path
     }
 }
 
-/// 模板：字段全空，注释写在 `_readme` 里（JSON 不支持注释）
-const TEMPLATE: &str = r#"{
-  "_readme": [
-    "port：固定本机监听端口（隧道转发要它），留空则用 3380 起顺延",
-    "publicUrl：浏览器实际访问的地址，例如 https://d.xfeng.cc",
-    "trustedHosts：额外放行的 authority（host 或 host:port），手机走局域网时把 http://192.168.1.5:3380 这类地址的 authority 也加进来",
-    "publicUrl 的 authority 会自动进 trustedHosts，不用重复写",
-    "改完在菜单「工具 → 重新加载远程配置」生效，或重启 App"
-  ],
-  "port": null,
-  "publicUrl": "",
-  "trustedHosts": []
+/// 清理受信地址列表：去空白、去空项、去重（保序）
+fn clean_hosts(list: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty() && seen.insert(h.clone()))
+        .collect()
 }
-"#;
 
 /// 逗号/空格分隔的列表
 fn split_list(text: &str) -> Vec<String> {
@@ -141,7 +207,7 @@ fn split_list(text: &str) -> Vec<String> {
 }
 
 /// 从 URL 取 authority（去掉协议、路径、默认端口）
-fn authority_of(url: &str) -> Option<String> {
+pub(crate) fn authority_of(url: &str) -> Option<String> {
     let rest = match url.find("://") {
         Some(i) => &url[i + 3..],
         None => url,

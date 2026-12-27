@@ -25,7 +25,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 
-use app::{chrome, menu, tray, App};
+use app::{chrome, menu, tray, App, Ui};
 use host::config::Config;
 use host::{bin, embed, port, supervisor};
 use support::errors::Failure;
@@ -93,6 +93,8 @@ pub enum UserEvent {
     Busy(usize),
     /// 页面里的提醒桥装好了：可以回放「唤醒后打开某个会话」
     BridgeReady,
+    /// 远程配置表单提交（页面弹层 → 壳）：JSON 载荷，校验、落盘、重启 dsh
+    RemoteSave(String),
     /// 仅测试用：自动隐藏
     AutoHide,
 }
@@ -212,6 +214,61 @@ fn init_logging() {
         std::process::id(),
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// 打开「远程配置」弹层。页面不在就绪态（启动中/错误页）时退回老办法：
+/// 直接用编辑器打开 remote.json，至少有条活路。
+fn open_remote_settings(shell: &mut App) {
+    if !matches!(shell.ui, Ui::Ready) {
+        menu::edit_remote_config();
+        return;
+    }
+    let remote = crate::host::remote::Remote::file();
+    let payload = serde_json::json!({
+        "publicUrl": remote.public_url.clone().unwrap_or_default(),
+        "port": remote.port,
+        "trustedHosts": remote.trusted_hosts,
+        "filePath": shorten_path(&crate::host::remote::Remote::path()),
+        "envOverride": crate::host::remote::Remote::env_override(),
+    });
+    open_settings_ui(shell, &payload.to_string());
+}
+
+/// 把 ~/Library/Application Support/... 缩成 ~/... 再塞给界面
+fn shorten_path(path: &std::path::Path) -> String {
+    let full = path.display().to_string();
+    match std::env::var_os("HOME") {
+        Some(home) => {
+            let home = std::path::PathBuf::from(home);
+            let home = home.display().to_string();
+            match full.strip_prefix(&home) {
+                Some(rest) => format!("~{rest}"),
+                None => full,
+            }
+        }
+        None => full,
+    }
+}
+
+/// 调页面侧的 open(payload)
+fn open_settings_ui(shell: &mut App, payload_json: &str) {
+    let script = format!(
+        "window.__dshxRemoteSettings&&window.__dshxRemoteSettings.open({})",
+        crate::support::js::js_str(payload_json)
+    );
+    if let Err(e) = shell.webview.evaluate_script(&script) {
+        eprintln!("[DSH X] 打开远程配置弹层失败: {e}");
+        menu::edit_remote_config();
+    }
+}
+
+/// 把校验结果回给弹层（ok / error）
+fn reply_settings(shell: &mut App, result_json: &str) {
+    let script = format!(
+        "window.__dshxRemoteSettings&&window.__dshxRemoteSettings.result({})",
+        crate::support::js::js_str(result_json)
+    );
+    let _ = shell.webview.evaluate_script(&script);
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -672,6 +729,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         proxy.clone(),
                     );
                 }
+                UserEvent::RemoteSave(payload) => {
+                    // 页面送来的是 JSON；解析/校验/落盘全在 remote 模块，
+                    // 失败只回错误不重启——重启会把刚填的东西全冲掉。
+                    let reply = match crate::host::remote::Remote::from_payload(&payload)
+                        .and_then(|remote| remote.save())
+                    {
+                        Ok(_) => {
+                            // 重启要拿「文件 + env + 派生白名单」那份，
+                            // save() 只回写到文件的字面值，不含派生项
+                            let remote = crate::host::remote::Remote::load();
+                            eprintln!(
+                                "[DSH X] 远程配置已保存: publicUrl={:?} trustedHosts={:?}",
+                                remote.public_url, remote.trusted_hosts
+                            );
+                            shell.cfg.remote = remote.clone();
+                            reply_settings(&mut shell, "{\"ok\":true}");
+                            // 同「重新加载远程配置」：旧 dsh 拿着旧 --public-url，
+                            // 只能换进程。页面会随导航刷新，弹层自然消失。
+                            supervisor::stop();
+                            supervisor::start(
+                                shell.cfg.port,
+                                shell.base(),
+                                shell.cfg.bin.clone(),
+                                shell.cfg.host.clone(),
+                                remote,
+                                proxy.clone(),
+                            );
+                            None
+                        }
+                        Err(e) => Some(e),
+                    };
+                    if let Some(err) = reply {
+                        let js = serde_json::json!({ "ok": false, "error": err });
+                        reply_settings(&mut shell, &js.to_string());
+                    }
+                }
                 UserEvent::Reload => {
                     // 页面自己刷新一次就够了，不重建 webview（重建必泄漏 WebContent 进程）
                     eprintln!("[DSH X] 用户点刷新");
@@ -915,6 +1008,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if ev.id.0 == menu::COPY_PUBLIC_URL {
                         menu::copy_public_url();
                     } else if ev.id.0 == menu::EDIT_REMOTE_CONFIG {
+                        open_remote_settings(&mut shell);
+                    } else if ev.id.0 == menu::OPEN_REMOTE_FILE {
                         menu::edit_remote_config();
                     } else if ev.id.0 == menu::RELOAD_REMOTE_CONFIG {
                         // 配置文件改完不用退 App：重读 → 换掉内存里的配置 →

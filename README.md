@@ -153,7 +153,7 @@ CUA 动作后 8s 进入 800ms 淡出，淡出期间每 16ms 推一次 alpha。�
 | `…/DSH X/instance.pid` | 壳（`main.rs` 单实例段） | 当前壳 pid（仅用于「把已有实例叫到前面」） | 可删 |
 | `…/DSH X/dsh.pid` + `dsh.port` | 壳（`host/port.rs`，原子写） | 自己拉起的 dsh 的 pid 与端口（两文件成对读）；崩溃后只用它认领孤儿 | 可删；壳就不再回收上次的 dsh（端口顺延，不会误杀） |
 | `…/DSH X/url.txt` | 壳（`host/auth.rs:24`，0600） | 带 token 的完整访问 URL | 可删；**含访问令牌，别外传** |
-| `…/DSH X/remote.json` | 壳（菜单「编辑远程配置…」写空模板，其余用户改） | 公网地址 `publicUrl` + 额外放行的 authority `trustedHosts`（`host/remote.rs`） | **可以改**：改完点「重新加载远程配置」，不用退 App |
+| `…/DSH X/remote.json` | 壳（菜单「工具 → 远程配置…」的表单写；「打开配置文件…」写空模板） | 公网地址 `publicUrl` + 额外放行的 authority `trustedHosts`（`host/remote.rs`） | **可以改**：改完点「重新加载远程配置」，不用退 App；表单保存会自动重启 dsh |
 | `~/Library/Logs/DSH X/DSH X.log`（+ `.1`） | 壳（`main.rs:128`） | 全部 stdout/stderr（含 dsh 输出），2MB 轮转，只留一份 | 可删；`DSH_X_LOG=0` 关掉落盘 |
 | `~/.dsh/`（`DSH_HOME` 可覆盖） | dsh 自己 | `profiles/web/`（`node_modules`、`cordis.patch.yml`）、`sessions/`、`attachments/` | 是用户主目录，随便改；壳只读其中三处（见下） |
 | `~/.dsh/profiles/web/cordis.patch.yml` | **用户 / dsh UI** | 插件配置（含 `ui-cua` 的 helper 路径） | 可以手改；壳**不写**它 |
@@ -400,9 +400,14 @@ open "target/dist/DSH X.app"
   就用它）。地址里的 authority 自动算进放行名单。
 - `trustedHosts`：额外放行的 `host[:port]`，局域网直连（如 `10.0.89.102:3080`）要写进来。
 - 环境变量 `DSH_X_PUBLIC_URL` / `DSH_X_TRUSTED_HOSTS` 优先级高于文件，且**追加**、不覆盖文件内容。
-- 菜单「DSH X → 编辑远程配置…」写一份带说明的空模板并用默认编辑器打开；改完点
-  「重新加载远程配置」重启 dsh 子进程即可生效，不用退 App。没配公网地址时，
-  「复制公网访问链接」置灰。
+- 菜单「工具 → 远程配置…」在页面里弹出表单（公网地址 / 监听端口 / 额外受信地址），
+  保存时壳做校验、原子写 `remote.json`、再重启 dsh 子进程，页面随导航刷新；不用退 App。
+  表单在 `assets/js/remote-settings.js`（Shadow DOM，样式与宿主页隔离）：提交走
+  `dshx:remote:save` IPC 回到壳，结果由壳 `evaluate_script` 调
+  `window.__dshxRemoteSettings.result({ok,error})` 送回表单显示。
+- 想要手改文件：菜单「工具 → 打开配置文件…」用默认编辑器打开同一份 JSON（没有就写空模板），
+  改完点「重新加载远程配置」。环境变量在覆盖文件时，表单里会提示「改这里不生效」。
+- 没配公网地址时，「复制公网访问链接」置灰。
 - **窗口始终导航到本机 `http://127.0.0.1:<port>/?token=…`**：dsh 广播的是公网地址，
   但壳会把它改写成同一条路径+查询串的本机地址（`host/auth.rs:localize`）。理由：
   这台机器上公网域名未必解析得通，而 token 只跟监听器有关；公网链接另存进 `url.txt`

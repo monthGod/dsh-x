@@ -66,6 +66,7 @@ pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
     let copy_public = MenuItem::with_id(COPY_PUBLIC_URL, COPY_PUBLIC_TITLE, true, None);
     COPY_PUBLIC_ITEM.with(|c| *c.borrow_mut() = Some(copy_public.clone()));
     let edit_remote = MenuItem::with_id(EDIT_REMOTE_CONFIG, EDIT_REMOTE_TITLE, true, None);
+    let open_remote_file = MenuItem::with_id(OPEN_REMOTE_FILE, OPEN_REMOTE_FILE_TITLE, true, None);
     let reload_remote = MenuItem::with_id(RELOAD_REMOTE_CONFIG, RELOAD_REMOTE_TITLE, true, None);
 
     // 开发者功能：默认关闭（inspector 会常驻对象，和「低内存」目标冲突），
@@ -87,6 +88,7 @@ pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
         &copy_url,
         &copy_public,
         &edit_remote,
+        &open_remote_file,
         &reload_remote,
         &PredefinedMenuItem::separator(),
         &dev_toggle,
@@ -113,12 +115,15 @@ pub fn install() -> Result<Menu, Box<dyn std::error::Error>> {
 pub const COPY_REMOTE_URL: &str = "copy-remote-url";
 /// 「复制公网访问链接」：配置文件里的 publicUrl
 pub const COPY_PUBLIC_URL: &str = "copy-public-url";
-/// 「编辑远程配置…」：打开 remote.json（没有就写一份空模板）
+/// 「远程配置…」：在页面里打开配置表单（页面没就绪时退回改文件）
 pub const EDIT_REMOTE_CONFIG: &str = "edit-remote-config";
+/// 「打开配置文件…」：直接拿编辑器改 remote.json
+pub const OPEN_REMOTE_FILE: &str = "open-remote-file";
 /// 「重新加载远程配置」：重读文件并重启 dsh，让新的 publicUrl 生效
 pub const RELOAD_REMOTE_CONFIG: &str = "reload-remote-config";
 
-const EDIT_REMOTE_TITLE: &str = "编辑远程配置…";
+const EDIT_REMOTE_TITLE: &str = "远程配置…";
+const OPEN_REMOTE_FILE_TITLE: &str = "打开配置文件…";
 const RELOAD_REMOTE_TITLE: &str = "重新加载远程配置";
 
 /// 勾选/取消「开发者功能」
@@ -165,7 +170,7 @@ pub fn copy_public_url() {
             eprintln!("[DSH X] 已复制公网访问链接 {url}");
         }
         None => {
-            eprintln!("[DSH X] 还没配置 publicUrl（工具 → 编辑远程配置…）");
+            eprintln!("[DSH X] 还没配置 publicUrl（工具 → 远程配置…）");
             flash_unavailable(&COPY_PUBLIC_ITEM, COPY_PUBLIC_UNAVAILABLE);
         }
     }
