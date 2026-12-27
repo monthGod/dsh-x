@@ -44,9 +44,12 @@ cd plugins/dshx-auth-gate
 
 随 App 分发时，插件被装进 profile 就自动加载——如果此时它挡住所有请求，
 用户会被锁在自己的窗口外面。所以：**没有任何账号时插件完全不介入**（纯直通），
-只打一条警告。跑一次 `useradd` 才真正启用，从下一次启动生效。
+只打一条警告。在 **设置 → 远程设置** 里建第一个账号（或跑一次 `useradd`）才真正启用，
+**立刻生效，不用重启**。
 
 ### 建账号
+
+设置页里点「保存账号」即可。命令行同样可用（脚本化、或设置页进不去时）：
 
 ```sh
 node ~/.dsh/profiles/web/node_modules/dshx-auth-gate/bin/dshx-gate.js useradd alice
@@ -92,6 +95,13 @@ npm publish --access public --registry=https://registry.npmjs.org
 
 ## 配置
 
+两层，**运行时层优先**：
+
+1. `~/.dsh/auth-gate/settings.json` —— DSH 设置页 **设置 → 远程设置** 写入，立刻生效，不用重启；
+2. profile 的 `cordis.patch.yml` —— 安装期默认值，晚于 bundle 自带配置。
+
+设置页能改的都在第 1 层；只有 `dataDir` 例外，它决定这份文件本身放在哪，必须在安装期定。
+
 在 profile 的 `cordis.patch.yml` 里覆盖（晚于 bundle 自带配置，优先级更高）：
 
 ```yaml
@@ -113,6 +123,21 @@ npm publish --access public --registry=https://registry.npmjs.org
     mobileAdaptation: true   # 手机/平板 UA 注入移动端样式
     mobileFontScale: 100     # 移动端字号百分比（80–160）
 ```
+
+### 设置页「远程设置」
+
+打开 DSH 设置，左栏最下面一排里找 **远程设置**（排在官方「远程连接」之后）。两个页签：
+
+- **接入**：账号（新增/改口令/删除，第一个账号一建好登录门就即刻生效）、登录页外观、会话与防护策略、地址与放行路径；
+- **在线会话**：每台已登录设备的 IP、设备指纹、最后活动、到期时间，可单条或全部踢下线（「本机」标的是当前这台的会话）。
+
+页面本身走在 `/__gate/admin`，注册时 `auth: 'required'`：官方 token 层先放行，再挑人，
+所以**只有已经能打开 app 的浏览器**才碰得到。写入还额外校验同源 `Origin`/`Referer`。
+
+一个设计后果值得记住：**没有账号时插件完全不介入**（见下「没有账号时门是『关』的」），
+但 admin 路由仍然注册——否则页面永远没办法创建第一个账号。所以「装好了但还没建账号」
+的本机，任何人都能打开设置页去建那个账号；这正是它取代 `useradd` 的地方，也让
+「先建账号再暴露到公网」成为唯一安全顺序。
 
 ### 移动端适配
 
@@ -157,6 +182,14 @@ $G status                # 状态目录/账号数/会话数/签名密钥
 | `/__gate/sessions` | GET | 当前账号的会话列表（JSON） |
 | `/__gate/sessions` | POST | `id=<会话>` 吊销指定会话 |
 | `/__gate/health` | GET | `{ok, users, sessions, launch}`，`launch` 为 false 说明没抓到补票入口 |
+| `/__gate/admin/state` | GET | 设置页的一次性全量状态：设置、账号、会话、运行时事实（`auth: required`） |
+| `/__gate/admin/settings` | POST | 校验并落盘一份设置补丁，立刻生效（同上） |
+| `/__gate/admin/user` | POST | 建账号 / 改口令；`remove: true` 删除（同上） |
+| `/__gate/admin/session` | POST | `id=<会话>` 踢一条，`all: true` 全踢（同上） |
+
+`/__gate/**` 是门自己渲染的页面，只在门启用时存在；`/__gate/admin/**` 走宿主的
+`webServer.register(..., auth: 'required')`，从门关着的时候就能用——否则改不了配置、
+也建不了第一个账号。
 
 ## 验证（本机实测通过）
 
@@ -176,7 +209,7 @@ curl -s -b j.txt -o /dev/null -w '%{http_code}\n' $B/              # 200（浏�
 本地不装 DSH 也能跑逻辑自测：
 
 ```sh
-node test/smoke.mjs   # 11/11
+node test/smoke.mjs   # 29/29
 ```
 
 ## 实现要点（踩过的坑）
@@ -216,10 +249,14 @@ node test/smoke.mjs   # 11/11
 
 ```
 lib/index.js       门：请求分流、登录、补票、升级鉴权
+lib/settings.js    两层设置的默认值、归一、白名单校验与原子落盘
+lib/admin.js       /__gate/admin JSON API（设置页的宿主侧）
+lib/client.js      设置页「远程设置」分区（浏览器侧，只 require("react")）
 lib/store.js       users/sessions/secret/audit 的原子文件存储
 lib/crypto.js      scrypt、HMAC seal/unseal、设备指纹
 lib/cookies.js     Cookie 解析与序列化
 lib/login-page.js  登录页（中/英）
+lib/remote.js      手机端文档注入（样式来自 dshweb，见 NOTICE）
 bin/dshx-gate.js   运维 CLI
 test/smoke.mjs     无宿主端到端测试
 scripts/install-into-profile.sh

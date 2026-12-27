@@ -1,11 +1,12 @@
 {
   "name": "dshx-auth-gate",
-  "version": "0.1.1",
-  "description": "Account+password gate in front of DSH web: 30-day sliding session, and silent re-mint of the official launch-token cookie so the browser never asks again.",
+  "version": "0.2.0",
+  "description": "在DSH网站前的账户+密码门：30天滑动会话、官方启动令牌cookie的静默重生成，并且全部配置都能在设置页「远程设置」里改。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
+    "./client": "./lib/client.js",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -26,6 +27,12 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ]
     }
   },
   "keywords": [

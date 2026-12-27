@@ -26,6 +26,8 @@ import {
 } from './crypto.js';
 import { parseCookies, serializeCookie } from './cookies.js';
 import { renderLoginPage } from './login-page.js';
+import { readSettingsFile, settingsFrom, writeSettingsFile } from './settings.js';
+import { ADMIN_PATH, registerAdmin } from './admin.js';
 
 export const name = 'dshx-auth-gate';
 export const inject = ['webServer'];
@@ -33,38 +35,19 @@ export const inject = ['webServer'];
 const DAY_MS = 86_400_000;
 const BODY_LIMIT = 8 * 1024;
 
-const DEFAULTS = {
-  sessionDays: 30,
-  renewBeforeDays: 5,
-  cookieName: 'dshx_gate',
-  cookieSecure: 'auto',
-  trustProxy: true,
-  dataDir: '',
-  publicUrl: '',
-  launchUrl: '',
-  pageTitle: 'DeepSeek Harness',
-  mobileAdaptation: true,
-  mobileFontScale: 100,
-  allowPaths: ['/favicon.ico'],
-  maxFailures: 5,
-  windowMinutes: 5,
-  lockMinutes: 15,
-};
+/**
+ * The gate installed by this process, reachable from the settings page and the
+ * smoke tests. `apply` assigns it; nothing else writes to it.
+ * @type {object|undefined}
+ */
+let activeGate;
 
 /**
- * Normalize plugin config over the defaults.
- * @param config - raw plugin config.
- * @returns settings.
+ * The live gate, or undefined when this process never installed one.
+ * @returns the gate instance.
  */
-function settingsFrom(config) {
-  const merged = { ...DEFAULTS, ...(config && typeof config === 'object' ? config : {}) };
-  merged.sessionDays = Math.max(1, Number(merged.sessionDays) || DEFAULTS.sessionDays);
-  merged.renewBeforeDays = Math.max(0, Number(merged.renewBeforeDays) || 0);
-  merged.maxFailures = Math.max(1, Number(merged.maxFailures) || DEFAULTS.maxFailures);
-  merged.allowPaths = Array.isArray(merged.allowPaths) ? merged.allowPaths.filter((p) => typeof p === 'string') : [];
-  merged.mobileAdaptation = merged.mobileAdaptation !== false;
-  merged.mobileFontScale = Math.min(Math.max(Number(merged.mobileFontScale) || DEFAULTS.mobileFontScale, 80), 160);
-  return merged;
+export function active() {
+  return activeGate;
 }
 
 /**
@@ -716,8 +699,12 @@ async function serveGateRoute(gate, req, res, url, method) {
  * @param config - plugin config.
  */
 export function apply(ctx, config) {
-  const settings = settingsFrom(config);
-  const dir = resolveDataDir(settings.dataDir);
+  const base = settingsFrom(config);
+  const dir = resolveDataDir(base.dataDir);
+  // Runtime settings win over the install-time config: they are what the
+  // settings page writes, and dataDir is excluded because it decides where this
+  // very file lives.
+  const settings = settingsFrom({ ...base, ...readSettingsFile(dir) });
   const store = new GateStore(dir);
 
   let key;
@@ -736,6 +723,12 @@ export function apply(ctx, config) {
     store,
     key,
     dataDir: dir,
+    // Read once, then kept current by the settings page: a gate with no accounts
+    // cannot authorize anyone, so it must not touch the request at all —
+    // shipped inside the app it would otherwise lock the owner out of their own
+    // window the moment it is embedded. Creating an account is the opt-in, and
+    // dropping the last one disarms it again.
+    armed: Object.keys(store.users()).length > 0,
     state: {
       launchScans: [],
       attempts: new Map(),
@@ -743,18 +736,38 @@ export function apply(ctx, config) {
       dummyRecord: hashPassword(randomToken(24)),
     },
   };
+  activeGate = gate;
 
-  // A gate with no accounts cannot authorize anyone, so it must not touch the
-  // request at all: shipped inside the app it would otherwise lock the owner
-  // out of their own window the moment it is embedded. Creating an account is
-  // the opt-in, and it takes effect on the next start.
-  const userCount = Object.keys(store.users()).length;
-  if (userCount === 0) {
+  if (!gate.armed) {
     ctx.logger?.warn?.(
-      `dshx-auth-gate: no account yet, gate is OFF (requests pass through). Create one with: dshx-gate useradd <name> --data-dir ${dir}`,
+      `dshx-auth-gate: no account yet, gate is OFF (requests pass through). Create one in 设置 → 远程设置, or with: dshx-gate useradd <name> --data-dir ${dir}`,
     );
-    return;
   }
+
+  // The settings page talks to this route, so it is registered even while the
+  // gate is disarmed — otherwise the page could never create the first account.
+  registerAdmin(ctx, {
+    store,
+    settings,
+    dir,
+    key,
+    describe: () => ({
+      on: gate.armed,
+      launch: currentLaunchUrl(gate),
+      protocol: gate.ctx.webServer?.protocol ?? '',
+      secureCookies: secureCookies(gate),
+    }),
+    // Persist first, then mutate in place: every request path reads
+    // `gate.settings` fresh, so a saved value is live on the very next request.
+    save(patch) {
+      writeSettingsFile(dir, { ...readSettingsFile(dir), ...patch });
+      Object.assign(gate.settings, patch);
+      gate.store.audit({ event: 'settings', keys: Object.keys(patch) });
+    },
+    changed() {
+      gate.armed = Object.keys(store.users()).length > 0;
+    },
+  });
 
   // Keep the array itself: the official authentication plugin appends its
   // tokenized entry during this same emit, so the contents are only complete
@@ -769,6 +782,12 @@ export function apply(ctx, config) {
   });
 
   ctx.on('webserver/request', async (req, res, next) => {
+    // A disarmed gate is invisible: no redirects, no 401s, and no mobile
+    // rewrite either, since there is nobody to authorize.
+    if (!gate.armed) {
+      await next();
+      return;
+    }
     let url;
     try {
       url = new URL(req.url ?? '/', 'http://gate.invalid');
@@ -777,6 +796,13 @@ export function apply(ctx, config) {
     }
     const method = (req.method ?? 'GET').toUpperCase();
 
+    // The admin API is served by a webServer route with `auth: 'required'`:
+    // hand the request on so the official token layer decides, instead of
+    // answering 404 from the gate's own page routes.
+    if (url.pathname === ADMIN_PATH || url.pathname.startsWith(`${ADMIN_PATH}/`)) {
+      await next();
+      return;
+    }
     if (url.pathname === '/__gate' || url.pathname.startsWith('/__gate/')) {
       await serveGateRoute(gate, req, res, url, method);
       return;
@@ -808,6 +834,7 @@ export function apply(ctx, config) {
   });
 
   ctx.on('webserver/upgrade', (req, socket, head, peer, next) => {
+    if (!gate.armed) return next();
     let url;
     try {
       url = new URL(req.url ?? '/', 'http://gate.invalid');
@@ -819,9 +846,11 @@ export function apply(ctx, config) {
     socket.destroy();
   });
 
-  ctx.logger?.info?.(
-    `dshx-auth-gate: active, ${userCount} account(s), ${settings.sessionDays}-day sessions, secure cookies ${secureCookies(gate) ? 'on' : 'off'}, state in ${dir}`,
-  );
+  if (gate.armed) {
+    ctx.logger?.info?.(
+      `dshx-auth-gate: active, ${Object.keys(store.users()).length} account(s), ${settings.sessionDays}-day sessions, secure cookies ${secureCookies(gate) ? 'on' : 'off'}, state in ${dir}`,
+    );
+  }
   // The launch URL is resolved lazily from whatever the host advertised, so
   // nothing to check here; a missing one is reported on first real need.
 }

@@ -6,7 +6,7 @@
  */
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from '../lib/index.js';
@@ -29,8 +29,16 @@ const logger = {
     throw new Error(`gate logged an error: ${message}`);
   },
 };
+/** Routes registered through `webServer.register`, keyed by path. */
+const routes = new Map();
 const ctx = {
-  webServer: { protocol: 'http:' },
+  webServer: {
+    protocol: 'http:',
+    register(route) {
+      routes.set(route.path, route);
+      return () => routes.delete(route.path);
+    },
+  },
   logger,
   on(name, handler) {
     (handlers[name] ??= []).push(handler);
@@ -100,7 +108,7 @@ function makeReq({ method = 'GET', url = '/', headers = {}, body = '' } = {}) {
  * @param options - request facts and downstream behaviour.
  * @returns the response and whether downstream ran.
  */
-async function run(options = {}) {
+async function run(options = {}, gateHandlers = handlers) {
   const req = makeReq(options);
   const res = makeRes();
   let downstream = false;
@@ -108,8 +116,22 @@ async function run(options = {}) {
     downstream = true;
     if (options.downstream) await options.downstream(res);
   };
-  for (const handler of handlers['webserver/request']) await handler(req, res, next);
+  for (const handler of gateHandlers['webserver/request']) await handler(req, res, next);
   return { res, downstream };
+}
+
+/**
+ * Drive one request into the admin route the way the host web server would,
+ * after `auth: 'required'` already admitted the caller.
+ * @param route - registered route.
+ * @param options - request facts.
+ * @returns the response.
+ */
+async function callAdmin(route, options = {}) {
+  const req = makeReq(options);
+  const res = makeRes();
+  await route.handler(req, res);
+  return res;
 }
 
 const results = [];
@@ -356,6 +378,153 @@ let sessionCookie = '';
     },
   });
   check('mobile json: untouched', () => assert.equal(api.res.body, '{"ok":true}'));
+}
+
+// 13. The settings page talks to /__gate/admin, which the host admits with
+//     `auth: 'required'` before this code runs.
+const admin = routes.get('/__gate/admin');
+check('admin route registered behind host auth', () => {
+  assert.ok(admin, 'admin route missing');
+  assert.equal(admin.kind, 'prefix');
+  assert.equal(admin.auth, 'required');
+});
+
+const state = JSON.parse((await callAdmin(admin, { url: '/__gate/admin/state', headers: { cookie: sessionCookie } })).body);
+check('admin state lists settings, accounts, sessions', () => {
+  assert.equal(state.ok, true);
+  assert.equal(state.settings.sessionDays, 30);
+  assert.equal(state.settings.dataDir, dir);
+  assert.equal(state.runtime.on, true);
+  assert.equal(state.users.length, 1);
+  assert.equal(state.users[0].name, 'alice');
+  assert.equal(state.sessions.length, 1);
+  assert.equal(state.sessions[0].current, true);
+});
+
+{
+  const res = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/settings',
+    headers: { 'content-type': 'application/json', cookie: sessionCookie },
+    body: JSON.stringify({ sessionDays: 7, pageTitle: '我的 DSH', cookieSecure: 'always', allowPaths: ['/favicon.ico', '/healthz'] }),
+  });
+  const body = JSON.parse(res.body);
+  const stored = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'));
+  check('admin settings persist and apply live', () => {
+    assert.equal(res.statusCode, 200);
+    assert.equal(body.settings.sessionDays, 7);
+    assert.equal(stored.sessionDays, 7);
+    assert.equal(stored.pageTitle, '我的 DSH');
+    assert.deepEqual(stored.allowPaths, ['/favicon.ico', '/healthz']);
+  });
+  // Live: the next sign-in must honour the new lifetime and the new title.
+  const login = await run({ url: '/__gate/login', headers: { accept: 'text/html' } });
+  check('saved settings are live without restart', () => {
+    assert.match(login.res.body, /我的 DSH/);
+    // The remember-me box follows sessionDays: positive means it is offered.
+    assert.match(login.res.body, /无需重输|Stay signed in/);
+  });
+}
+
+{
+  const res = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/settings',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ bogus: 1 }),
+  });
+  check('admin rejects unknown setting', () => {
+    assert.equal(res.statusCode, 400);
+    assert.match(JSON.parse(res.body).error, /未知设置项/);
+  });
+  const bad = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/settings',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sessionDays: 0 }),
+  });
+  check('admin rejects out-of-range setting', () => {
+    assert.equal(bad.statusCode, 400);
+    assert.match(JSON.parse(bad.body).error, /登录有效期/);
+  });
+  const immutable = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/settings',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ dataDir: '/tmp/elsewhere' }),
+  });
+  check('admin refuses to move the data directory', () => {
+    assert.equal(immutable.statusCode, 400);
+    assert.match(JSON.parse(immutable.body).error, /安装时配置/);
+  });
+}
+
+{
+  const short = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/user',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'bob', password: 'short' }),
+  });
+  check('admin refuses a short password', () => {
+    assert.equal(short.statusCode, 400);
+    assert.match(JSON.parse(short.body).error, /至少 8 位/);
+  });
+  const created = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/user',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'bob', password: 'a longer password' }),
+  });
+  const users = JSON.parse(readFileSync(join(dir, 'users.json'), 'utf8')).users;
+  check('admin creates an account', () => {
+    assert.equal(created.statusCode, 200);
+    assert.ok(users.bob, 'bob not stored');
+    assert.ok(users.bob.hash, 'password not hashed');
+  });
+  const removed = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/user',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'bob', remove: true }),
+  });
+  const after = JSON.parse(readFileSync(join(dir, 'users.json'), 'utf8')).users;
+  check('admin removes an account', () => {
+    assert.equal(removed.statusCode, 200);
+    assert.equal(after.bob, undefined);
+    assert.ok(after.alice, 'alice must survive');
+  });
+  const crossSite = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/user',
+    headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+    body: JSON.stringify({ name: 'mallory', password: 'a longer password' }),
+  });
+  check('admin refuses cross-site writes', () => {
+    assert.equal(crossSite.statusCode, 403);
+    assert.match(JSON.parse(crossSite.body).error, /跨站/);
+  });
+}
+
+{
+  const res = await callAdmin(admin, {
+    method: 'POST',
+    url: '/__gate/admin/session',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ all: true }),
+  });
+  const live = JSON.parse(readFileSync(join(dir, 'sessions.json'), 'utf8')).sessions;
+  check('admin revokes every session', () => {
+    assert.equal(res.statusCode, 200);
+    assert.equal(JSON.parse(res.body).revoked, 1);
+    assert.ok(Object.values(live).every((session) => session.revoked), 'sessions still live');
+  });
+  // And the revoked cookie no longer opens the app.
+  const { res: after } = await run({ url: '/', headers: { accept: 'text/html', cookie: sessionCookie } });
+  check('revoked session falls back to the sign-in page', () => {
+    assert.equal(after.statusCode, 303);
+    assert.equal(after.headers.location, '/__gate/login');
+  });
 }
 
 rmSync(dir, { recursive: true, force: true });
