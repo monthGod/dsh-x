@@ -1,0 +1,52 @@
+{
+  "name": "dshx-auth-gate",
+  "version": "0.1.0",
+  "description": "Account+password gate in front of DSH web: 30-day sliding session, and silent re-mint of the official launch-token cookie so the browser never asks again.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "dshx-gate": "bin/dshx-gate.js"
+  },
+  "files": [
+    "lib",
+    "bin",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.3.0-rc.2 <0.4.0-0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "dsh-bundle",
+    "auth",
+    "login-gate",
+    "password",
+    "self-hosted"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/monthGod/dsh-x.git",
+    "directory": "plugins/dshx-auth-gate"
+  },
+  "homepage": "https://github.com/monthGod/dsh-x/tree/main/plugins/dshx-auth-gate",
+  "bugs": {
+    "url": "https://github.com/monthGod/dsh-x/issues"
+  },
+  "author": "fanrufeng <234261267@qq.com>",
+  "license": "MIT"
+}

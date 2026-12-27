@@ -1,0 +1,19 @@
+dshx-auth-gate
+Copyright (c) 2026 fanrufeng. MIT licensed (see LICENSE).
+
+This package contains code derived from a third-party project:
+
+  dshweb v0.1.3  —  https://github.com/zwkit/dshweb
+  Copyright (c) 2026 zwkit
+  License: MIT
+  Commit vendored from: 4667e05e67e6183a4f0de981c8b3e1765a6b57cc
+
+  Derived file:
+    lib/vendor/mobile.js
+      Extracted verbatim from dshweb v0.1.3 `lib/gateway/server.js`
+      (source line ranges 1972-2319, 2320-2341, 2478-2581, 2586-2608).
+      Only the diagnostic probe POST /api/dshweb/top-probe was dropped.
+      The file carries the same notice in its own header comment.
+
+dshweb is itself MIT licensed; its permission notice is reproduced here and
+in lib/vendor/mobile.js, as the license requires for substantial portions.

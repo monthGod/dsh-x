@@ -1,0 +1,17 @@
+# Applied when this package appears in a profile's dsh.profile.bundles list.
+# Override any value from the profile's own cordis.patch.yml (a later layer).
+- insert:
+    - id: dshx-auth-gate
+      name: dshx-auth-gate
+      config:
+        # Browser session lifetime, in days. Sliding: active use keeps it alive.
+        sessionDays: 30
+        # Reinforce the cookie once fewer than this many days remain.
+        renewBeforeDays: 5
+        # auto = Secure when publicUrl is https (recommended behind a TLS proxy).
+        cookieSecure: auto
+        # Behind nginx/frp the socket peer is always 127.0.0.1; forwarded
+        # headers are used for rate limiting and audit only, never for auth.
+        trustProxy: true
+        # Set to the public origin of THIS instance, e.g. https://d.xfeng.cc
+        # publicUrl: https://d.xfeng.cc
