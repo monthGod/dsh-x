@@ -527,5 +527,85 @@ check('admin state lists settings, accounts, sessions', () => {
   });
 }
 
+// 15. The host publishes its own address; a blank `publicUrl` means "use it".
+//     Both sources are optional, so each is exercised separately.
+{
+  const dir2 = mkdtempSync(join(tmpdir(), 'dshx-gate-addr-'));
+  const store2 = new GateStore(resolveDataDir(dir2));
+  store2.saveUser('alice', hashPassword('correct horse battery'));
+  const routes2 = new Map();
+  /** Build a fake context with the given advertised address sources. */
+  const makeCtx = (advertised, origin, protocol = 'http:') => ({
+    webServer: {
+      protocol,
+      register(route) {
+        routes2.set(route.path, route);
+        return () => routes2.delete(route.path);
+      },
+      ...(origin === undefined
+        ? {}
+        : {
+            getOrigin: () => {
+              if (origin instanceof Error) throw origin;
+              return origin;
+            },
+          }),
+    },
+    ...(advertised === undefined ? {} : { get: (name) => (name === 'webApp' ? { getAdvertisedUrl: () => advertised } : undefined) }),
+    logger,
+    on() {
+      return () => {};
+    },
+  });
+  /**
+   * Apply the gate to a fresh context and read what it reports about addresses.
+   * @param ctx2 - fake context.
+   * @param config - extra plugin config.
+   * @returns parsed admin state.
+   */
+  const stateFor = async (ctx2, config = {}) => {
+    apply(ctx2, { dataDir: dir2, ...config });
+    const res = await callAdmin(routes2.get('/__gate/admin'), { url: '/__gate/admin/state' });
+    return JSON.parse(res.body);
+  };
+
+  // The web runtime advertises `--public-url` with a trailing slash.
+  const viaApp = await stateFor(makeCtx('https://d.example.com/'));
+  check('advertised address comes from the web runtime', () => {
+    assert.equal(viaApp.runtime.advertised, 'https://d.example.com');
+    assert.equal(viaApp.runtime.effectivePublicUrl, 'https://d.example.com');
+    // https is the only evidence available behind a TLS-terminating proxy.
+    assert.equal(viaApp.runtime.secureCookies, true);
+    assert.equal(viaApp.settings.publicUrl, '');
+  });
+
+  // Without a web runtime the listener origin is the fallback; http keeps the
+  // cookie insecure, which is correct for a plain local listener.
+  const viaOrigin = await stateFor(makeCtx(undefined, 'http://127.0.0.1:3280'));
+  check('advertised address falls back to the listener origin', () => {
+    assert.equal(viaOrigin.runtime.advertised, 'http://127.0.0.1:3280');
+    assert.equal(viaOrigin.runtime.secureCookies, false);
+  });
+
+  // An explicit setting always wins over what the host publishes.
+  const explicit = await stateFor(makeCtx('https://d.example.com/'), { publicUrl: 'http://box.local:3280' });
+  check('explicit publicUrl wins over the advertised address', () => {
+    assert.equal(explicit.runtime.advertised, 'https://d.example.com');
+    assert.equal(explicit.runtime.effectivePublicUrl, 'http://box.local:3280');
+    assert.equal(explicit.runtime.secureCookies, false);
+  });
+
+  // Reading the origin before the listener binds throws, and that must not
+  // break the settings page.
+  const broken = await stateFor(makeCtx(undefined, new Error('webserver: origin read before the listener bound a port')));
+  check('unreadable origin degrades to an empty advertised address', () => {
+    assert.equal(broken.runtime.advertised, '');
+    assert.equal(broken.runtime.effectivePublicUrl, '');
+    assert.equal(broken.runtime.secureCookies, false);
+  });
+
+  rmSync(dir2, { recursive: true, force: true });
+}
+
 rmSync(dir, { recursive: true, force: true });
 process.stdout.write(`${results.join('\n')}\n${results.filter((line) => line.startsWith('PASS')).length}/${results.length} passed\n`);

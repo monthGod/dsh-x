@@ -51,6 +51,48 @@ export function active() {
 }
 
 /**
+ * The address this instance publishes, as the host knows it.
+ *
+ * Two sources, in the order the host itself uses: the Web runtime's advertised
+ * root (what `--public-url` sets, otherwise the listener origin), then the
+ * listener origin directly. Both can be unavailable — the origin lookup throws
+ * before the listener binds, and a headless host may provide neither — so every
+ * step is guarded and an unknown address is simply ''.
+ * @param gate - gate instance.
+ * @returns address without a trailing slash, or ''.
+ */
+function advertisedUrl(gate) {
+  const clean = (value) => {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    return /^https?:\/\//i.test(trimmed) ? trimmed.replace(/\/+$/, '') : '';
+  };
+  try {
+    const app = typeof gate.ctx.get === 'function' ? gate.ctx.get('webApp') : undefined;
+    const fromApp = clean(app?.getAdvertisedUrl?.());
+    if (fromApp) return fromApp;
+  } catch {
+    // No web runtime mounted, or it is not ready yet.
+  }
+  try {
+    return clean(gate.ctx.webServer?.getOrigin?.());
+  } catch {
+    // The listener has not bound a port yet.
+  }
+  return '';
+}
+
+/**
+ * The address used for the public https questions: the operator's own answer
+ * when they gave one, otherwise whatever the host advertises.
+ * @param gate - gate instance.
+ * @returns address without a trailing slash, or ''.
+ */
+function effectivePublicUrl(gate) {
+  return gate.settings.publicUrl || advertisedUrl(gate);
+}
+
+/**
  * Whether our own cookie should carry Secure.
  * @param gate - gate instance.
  * @returns true when the browser reaches us over TLS.
@@ -65,7 +107,9 @@ function secureCookies(gate) {
     protocol = undefined;
   }
   if (protocol === 'https:') return true;
-  return /^https:\/\//i.test(gate.settings.publicUrl || '');
+  // Behind a TLS-terminating proxy the listener speaks plain HTTP, so the only
+  // evidence of https is the address the host publishes.
+  return /^https:\/\//i.test(effectivePublicUrl(gate));
 }
 
 /**
@@ -756,6 +800,10 @@ export function apply(ctx, config) {
       launch: currentLaunchUrl(gate),
       protocol: gate.ctx.webServer?.protocol ?? '',
       secureCookies: secureCookies(gate),
+      // What the host itself publishes, so the settings page can show the
+      // address a blank `publicUrl` already means instead of a made-up example.
+      advertised: advertisedUrl(gate),
+      effectivePublicUrl: effectivePublicUrl(gate),
     }),
     // Persist first, then mutate in place: every request path reads
     // `gate.settings` fresh, so a saved value is live on the very next request.

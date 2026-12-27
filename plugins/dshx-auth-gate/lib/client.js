@@ -336,16 +336,24 @@ window.__ModuleLoader__.load({
 		 */
 		function AddressCard({ state, patch, busy }) {
 			const settings = state.settings;
+			const runtime = state.runtime ?? {};
+			const advertised = typeof runtime.advertised === "string" ? runtime.advertised : "";
+			const effective = typeof runtime.effectivePublicUrl === "string" ? runtime.effectivePublicUrl : "";
+			const fromSetting = settings.publicUrl.length > 0;
 			return react.createElement(
 				"div",
 				{ className: "dxg-card" },
 				react.createElement(Row, {
 					label: "公网地址",
-					hint: "手机/外网访问本实例时使用的地址；留空则用请求自身的来源",
+					hint: fromSetting
+						? "手机/外网访问本实例时使用的地址"
+						: effective
+							? `当前生效：${effective}（留空即使用宿主的公布地址；这里填了就以这里为准）`
+							: "手机/外网访问本实例时使用的地址；留空则用请求自身的来源",
 				}, react.createElement(Field, {
 					value: settings.publicUrl,
 					size: "lg",
-					placeholder: "https://d.example.com",
+					placeholder: advertised || "自动（请求来源）",
 					disabled: busy,
 					onCommit: (value) => patch({ publicUrl: value }),
 				})),

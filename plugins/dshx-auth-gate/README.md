@@ -110,9 +110,9 @@ npm publish --access public --registry=https://registry.npmjs.org
   config:
     sessionDays: 30          # 门 cookie 寿命，也是滑动窗口
     renewBeforeDays: 5       # 剩余天数低于此值时续期
-    cookieSecure: auto       # auto = publicUrl 是 https 就加 Secure
+    cookieSecure: auto       # auto = 生效地址是 https 就加 Secure
     trustProxy: true         # 用 X-Forwarded-For 做限速与审计，不用于鉴权
-    publicUrl: https://d.xfeng.cc
+    publicUrl: https://d.xfeng.cc   # 留空 = 用宿主公布的地址（见下）
     launchUrl: ''            # 一般留空，自动从 entry-url 事件取
     pageTitle: DeepSeek Harness
     allowPaths: ['/favicon.ico']
@@ -133,6 +133,11 @@ npm publish --access public --registry=https://registry.npmjs.org
 
 页面本身走在 `/__gate/admin`，注册时 `auth: 'required'`：官方 token 层先放行，再挑人，
 所以**只有已经能打开 app 的浏览器**才碰得到。写入还额外校验同源 `Origin`/`Referer`。
+
+「公网地址」留空不回填，是刻意的：留空就表示「用宿主自己公布的地址」，页面会把它显示成
+占位符（`--public-url` 的值，没有则监听器 origin）。取地址的顺序与宿主一致——
+`ctx.get('webApp').getAdvertisedUrl()` → `ctx.webServer.getOrigin()`，两者都可能不可用
+（监听器还没绑端口时 `getOrigin()` 会抛），所以一路 try/catch，读不到就当作空。
 
 一个设计后果值得记住：**没有账号时插件完全不介入**（见下「没有账号时门是『关』的」），
 但 admin 路由仍然注册——否则页面永远没办法创建第一个账号。所以「装好了但还没建账号」
@@ -209,7 +214,7 @@ curl -s -b j.txt -o /dev/null -w '%{http_code}\n' $B/              # 200（浏�
 本地不装 DSH 也能跑逻辑自测：
 
 ```sh
-node test/smoke.mjs   # 29/29
+node test/smoke.mjs   # 33/33
 ```
 
 ## 实现要点（踩过的坑）
@@ -224,7 +229,10 @@ node test/smoke.mjs   # 29/29
    官方 cookie 名是 `<prefix>+base64url(sha256(authority))`，为此写死格式等于自绑版本。我们只信「361 重定向到官方 launch URL」这一条公开契约。
 
 4. **凭据只从 cookie 来**。
-   `X-Forwarded-For` 只用于限速和审计，永不参与鉴权；`secure` 属性按 `publicUrl`/监听协议推断，绝不信任转发头。
+   `X-Forwarded-For` 只用于限速和审计，永不参与鉴权；`secure` 属性按生效地址
+   （`publicUrl`，留空则宿主公布的地址）与监听协议推断，绝不信任转发头。
+   公网实例通常跑在 TLS 终止代理后面，监听器只会说 `http:`，此时公布地址里的
+   `https://` 是唯一的判断依据。
 
 5. **跳转要用请求自己的 origin**。
    launch URL 是给手机/公网用的（`--public-url`），桌面 App 却是个停在

@@ -161,7 +161,7 @@ function sessionRow(id, record, currentId) {
  * @param api.settings - live settings object, mutated in place on save.
  * @param api.dir - gate data directory.
  * @param api.key - cookie signing key, used to spot the caller's own session.
- * @param api.describe - returns runtime facts: `{on, launch, protocol}`.
+ * @param api.describe - returns runtime facts: `{on, launch, protocol, secureCookies, advertised, effectivePublicUrl}`.
  * @param api.save - persists a settings patch and applies it live.
  * @param api.changed - recomputes derived state after accounts change.
  * @returns the handler.
@@ -201,6 +201,11 @@ export function adminHandler(api) {
         launch: typeof facts.launch === 'string' ? facts.launch : '',
         protocol: typeof facts.protocol === 'string' ? facts.protocol : '',
         secureCookies: Boolean(facts.secureCookies),
+        // The address the host publishes for itself. A blank `publicUrl`
+        // setting means "use this", so the page shows it as the placeholder
+        // rather than an invented example domain.
+        advertised: typeof facts.advertised === 'string' ? facts.advertised : '',
+        effectivePublicUrl: typeof facts.effectivePublicUrl === 'string' ? facts.effectivePublicUrl : '',
         users: Object.keys(users).length,
         sessions: Object.keys(sessions).length,
       },
