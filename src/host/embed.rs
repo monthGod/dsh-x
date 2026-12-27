@@ -86,6 +86,14 @@ pub fn ensure_plugin(profile_dir: &Path, name: &str) -> Result<bool, String> {
         return Err(format!("app 包里没有内置插件 {name}"));
     };
 
+    // 先把 profile 里那份自指 link 修掉：内容没变时下面会直接 return，
+    // 但 package.json 里的毒条目必须清掉，否则下次 pnpm 又会删掉整个目录。
+    repair_manifest(profile_dir, name);
+    // 同理，`node_modules/.modules.yaml` 里残留的 hoistedLocations 条目会让
+    // pnpm 下次认为"这个位置该放别的包"，把整个 node_modules 重建一遍，
+    // 我们落盘的实体目录就跟着没了。
+    repair_hoisted_locations(profile_dir, name);
+
     let dest = profile_dir.join("node_modules").join(name);
 
     if installed(profile_dir, name) {
@@ -156,6 +164,118 @@ pub fn ensure_plugin(profile_dir: &Path, name: &str) -> Result<bool, String> {
         return Err(e);
     }
     Ok(true)
+}
+
+/// `spec` 是不是「指向 `node_modules/<name>` 自己」的写法。
+///
+/// 这种写法（`link:./node_modules/<name>` 等）等于让 pnpm 把一个目录链接到
+/// 它自己的位置：pnpm 在 `linkDirectDepsOfProject` 阶段判定「目标不该在这儿」，
+/// 于是把实体移进 `node_modules/.ignored` 并删掉，dsh 随即报
+/// `cannot resolve profile bundle "<name>"`。
+fn is_self_link(spec: &str, name: &str) -> bool {
+    let spec = spec.trim();
+    let self_link = format!("./node_modules/{name}");
+    let variants = [
+        format!("link:{self_link}"),
+        self_link.clone(),
+        format!("file:{self_link}"),
+    ];
+    variants.iter().any(|v| v == spec)
+}
+
+/// 把 profile `package.json` 里指向自己的 link 条目删掉。返回 `true` 表示改过。
+///
+/// 用户自己 `dsh plugin add <name>@<版本>` 装出来的（版本号 / registry 写法）
+/// 不动：那是真的依赖，pnpm 该管。
+pub fn repair_manifest(profile_dir: &Path, name: &str) -> bool {
+    let path = profile_dir.join("package.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(deps) = root
+        .as_object_mut()
+        .and_then(|o| o.get_mut("dependencies"))
+        .and_then(|d| d.as_object_mut())
+    else {
+        return false;
+    };
+    let poisoned = deps
+        .get(name)
+        .and_then(|v| v.as_str())
+        .is_some_and(|spec| is_self_link(spec, name));
+    if !poisoned {
+        return false;
+    }
+    deps.remove(name);
+    let out = match serde_json::to_string_pretty(&root) {
+        Ok(out) => out,
+        Err(_) => return false,
+    };
+    let tmp = path.with_extension("json.dshx-tmp");
+    if std::fs::write(&tmp, out + "\n").is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+/// 清掉 `node_modules/.modules.yaml` 里指向本插件目录的 `hoistedLocations` 条目。
+///
+/// 这个文件（名字叫 yaml，pnpm 11 实际写的是 JSON）记录了「哪个已解析的包被放在
+/// 哪个位置」。我们绕过 pnpm 直接落盘的目录从来没被记进去，一旦里面残留了
+/// `"<name>@<旧版本>": ["node_modules/<name>"]`，pnpm 下次就会判定这段记录过期并
+/// **重建整个 node_modules**（日志 `Recreating …/node_modules`），我们放的目录
+/// 随之消失，dsh 启动即报 `cannot resolve profile bundle`。返回 `true` 表示改过。
+pub fn repair_hoisted_locations(profile_dir: &Path, name: &str) -> bool {
+    let path = profile_dir.join("node_modules").join(".modules.yaml");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    // 只处理 JSON 形态：解析不了就说明不是我们认识的布局，宁可不动
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(held) = root
+        .as_object_mut()
+        .and_then(|o| o.get_mut("hoistedLocations"))
+        .and_then(|h| h.as_object_mut())
+    else {
+        return false;
+    };
+    let prefix = format!("{name}@");
+    let stale: Vec<String> = held
+        .iter()
+        .filter(|(key, value)| {
+            if !key.starts_with(&prefix) {
+                return false;
+            }
+            // 只清指向我们这份目录的；同名包在别处（如 .pnpm 里的真依赖）不动
+            value.as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|entry| entry.as_str() == Some(&format!("node_modules/{name}")))
+            })
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    if stale.is_empty() {
+        return false;
+    }
+    for key in &stale {
+        held.remove(key);
+    }
+    let out = match serde_json::to_string_pretty(&root) {
+        Ok(out) => out,
+        Err(_) => return false,
+    };
+    let tmp = path.with_extension("yaml.dshx-tmp");
+    if std::fs::write(&tmp, out + "\n").is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 /// 标记文件里的指纹（`None` 表示不是 App 装的）。
@@ -254,18 +374,29 @@ fn register_bundle(profile_dir: &Path, name: &str) -> Result<(), String> {
     let mut root: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("解析 {}: {e}", path.display()))?;
 
-    let version = bundle_version(name);
     let Some(obj) = root.as_object_mut() else {
         return Err("package.json 不是对象".into());
     };
 
-    // dependencies
+    // dependencies：只保留「指向 npm 上同名版本」的写法。
+    //
+    // 早先这里写的是 `link:./node_modules/<name>`（自指 link）。那会让 pnpm 在
+    // 下一次 `dsh plugin ...`（= profile 里的 `pnpm install`）时，把
+    // `node_modules/<name>` 当成「该在别处的链接目标」移进 `.ignored` 并删掉，
+    // 随后 dsh 启动报 `cannot resolve profile bundle "<name>"`。实体目录本身
+    // 不带 dependencies 条目 pnpm 是不动的，所以这里的正确做法是：有这个
+    // 自指 link 就删掉，其余形态（用户自己装的版本号/registry 写法）原样留着。
     let deps = obj
         .entry("dependencies")
         .or_insert_with(|| serde_json::json!({}));
     if let Some(deps) = deps.as_object_mut() {
-        deps.entry(name)
-            .or_insert_with(|| serde_json::Value::String(version.clone()));
+        let poisoned = deps
+            .get(name)
+            .and_then(|v| v.as_str())
+            .is_some_and(|spec| is_self_link(spec, name));
+        if poisoned {
+            deps.remove(name);
+        }
     }
 
     // dsh.profile.bundles
@@ -293,15 +424,6 @@ fn register_bundle(profile_dir: &Path, name: &str) -> Result<(), String> {
     std::fs::write(&tmp, out + "\n").map_err(|e| format!("写 {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("替换 {}: {e}", path.display()))?;
     Ok(())
-}
-
-/// 内置插件的版本号，用来自证"这是 App 带的那份"
-fn bundle_version(name: &str) -> String {
-    embed_dir(name)
-        .and_then(|d| std::fs::read_to_string(d.join("package.json")).ok())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(String::from))
-        .unwrap_or_else(|| "0.0.0".into())
 }
 
 /// 递归拷贝（保留权限位；跳过符号链接目标，只搬实体）
@@ -365,4 +487,154 @@ pub fn prepare(profile: &str) -> Option<String> {
         }
     }
     (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dshx-embed-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_manifest(dir: &Path, text: &str) {
+        std::fs::write(dir.join("package.json"), text).unwrap();
+    }
+
+    #[test]
+    fn self_links_are_recognised_in_every_spelling() {
+        assert!(is_self_link("link:./node_modules/foo", "foo"));
+        assert!(is_self_link("./node_modules/foo", "foo"));
+        assert!(is_self_link("file:./node_modules/foo", "foo"));
+        assert!(is_self_link("  link:./node_modules/foo  ", "foo"));
+        // 别的目录的 link 是健康写法，不能动
+        assert!(!is_self_link("link:./local-plugins/foo", "foo"));
+        // 指向 npm 上同名版本也留着（那是用户真装的依赖）
+        assert!(!is_self_link("0.2.4", "foo"));
+        assert!(!is_self_link("^0.2.4", "foo"));
+        assert!(!is_self_link("link:./node_modules/bar", "foo"));
+    }
+
+    #[test]
+    fn repair_drops_the_poisoned_entry_and_keeps_the_rest() {
+        let dir = scratch("repair");
+        write_manifest(
+            &dir,
+            r#"{
+  "name": "web",
+  "dependencies": {
+    "dshx-auth-gate": "link:./node_modules/dshx-auth-gate",
+    "other": "^1.2.3"
+  },
+  "dsh": { "profile": { "bundles": ["dshx-auth-gate"] } }
+}"#,
+        );
+        assert!(repair_manifest(&dir, "dshx-auth-gate"), "毒条目应该被删掉");
+        let text = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        let root: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(root["dependencies"].get("dshx-auth-gate").is_none());
+        assert_eq!(root["dependencies"]["other"], "^1.2.3");
+        // bundles 不该被动
+        assert_eq!(root["dsh"]["profile"]["bundles"][0], "dshx-auth-gate");
+        // 幂等：第二次没有可修的
+        assert!(!repair_manifest(&dir, "dshx-auth-gate"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_leaves_a_real_dependency_alone() {
+        let dir = scratch("leave");
+        write_manifest(
+            &dir,
+            r#"{ "dependencies": { "dshx-auth-gate": "0.2.4" } }"#,
+        );
+        assert!(!repair_manifest(&dir, "dshx-auth-gate"));
+        let root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(root["dependencies"]["dshx-auth-gate"], "0.2.4");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_hoisted_locations_are_dropped() {
+        let dir = scratch("hoisted");
+        let nm = dir.join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+        std::fs::write(
+            nm.join(".modules.yaml"),
+            r#"{
+  "nodeLinker": "hoisted",
+  "hoistedLocations": {
+    "dshx-auth-gate@0.1.1": ["node_modules/dshx-auth-gate"],
+    "left-pad@1.3.0": ["node_modules/left-pad"]
+  }
+}"#,
+        )
+        .unwrap();
+        assert!(repair_hoisted_locations(&dir, "dshx-auth-gate"));
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(nm.join(".modules.yaml")).unwrap())
+                .unwrap();
+        assert!(after["hoistedLocations"].get("dshx-auth-gate@0.1.1").is_none());
+        // 别的包的记录不能碰
+        assert!(after["hoistedLocations"].get("left-pad@1.3.0").is_some());
+        assert_eq!(after["nodeLinker"], "hoisted");
+        // 幂等
+        assert!(!repair_hoisted_locations(&dir, "dshx-auth-gate"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hoisted_repair_leaves_a_foreign_install_alone() {
+        let dir = scratch("hoisted-foreign");
+        let nm = dir.join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+        // 同名包真实存在于 .pnpm 里（不是我们那个位置）时不要动记录
+        std::fs::write(
+            nm.join(".modules.yaml"),
+            r#"{"hoistedLocations": {"dshx-auth-gate@0.2.4": ["node_modules/.pnpm/dshx-auth-gate@0.2.4/node_modules/dshx-auth-gate"]}}"#,
+        )
+        .unwrap();
+        assert!(!repair_hoisted_locations(&dir, "dshx-auth-gate"));
+        // 文件根本不是 JSON（真 YAML）时也不动
+        std::fs::write(nm.join(".modules.yaml"), "hoistedLocations:\n  a: b\n").unwrap();
+        assert!(!repair_hoisted_locations(&dir, "dshx-auth-gate"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_is_quiet_when_there_is_no_manifest() {
+        let dir = scratch("missing");
+        assert!(!repair_manifest(&dir, "dshx-auth-gate"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_keeps_key_order_of_the_user_manifest() {
+        let dir = scratch("order");
+        write_manifest(
+            &dir,
+            r#"{
+  "name": "web",
+  "dependencies": {
+    "zeta": "1.0.0",
+    "dshx-auth-gate": "link:./node_modules/dshx-auth-gate",
+    "alpha": "2.0.0"
+  }
+}"#,
+        );
+        assert!(repair_manifest(&dir, "dshx-auth-gate"));
+        let text = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        let zeta = text.find("\"zeta\"").unwrap();
+        let alpha = text.find("\"alpha\"").unwrap();
+        assert!(zeta < alpha, "原有键顺序要保持：\n{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

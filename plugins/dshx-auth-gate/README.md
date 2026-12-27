@@ -38,7 +38,16 @@ cd plugins/dshx-auth-gate
 ./scripts/install-into-profile.sh --profile web --dsh-home ~/.dsh
 ```
 
-脚本会复制包体、在 profile 的 `package.json` 里加依赖并把 `dshx-auth-gate` 追加进 `dsh.profile.bundles`（原子写）。
+脚本会复制包体、把 `dshx-auth-gate` 追加进 profile `package.json` 的
+`dsh.profile.bundles`（原子写）。**不会**在 `dependencies` 里加任何条目：
+早期版本写的是 `link:./node_modules/dshx-auth-gate`（指向自己的 link），
+pnpm（也就是 `dsh plugin add/remove` 背后跑的东西）会在
+`linkDirectDepsOfProject` 阶段把实体目录移进 `node_modules/.ignored` 并删掉，
+之后 dsh 启动就报 `cannot resolve profile bundle "dshx-auth-gate"`。
+没有依赖条目时，pnpm 的 `install` / `install --frozen-lockfile` / `add` / `remove`
+都不会碰这个目录（实测）。脚本同时会清掉这两处历史遗留的毒记录
+（`dependencies` 里的自指 link、`node_modules/.modules.yaml` 里指向本目录的
+`hoistedLocations`）。
 
 ### 没有账号时门是「关」的
 
