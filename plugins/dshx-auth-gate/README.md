@@ -245,6 +245,12 @@ node test/smoke.mjs   # 34/34
 6. **状态目录损坏不能锁死自己**。
    `store.js` 遇到坏 JSON 会改名 `.corrupt-<ts>` 后重建；签名密钥读不到时插件**主动不装门**并报错，而不是把所有请求挡在外面。
 
+7. **别用 `window.confirm` / `alert` / `prompt`**。
+   桌面壳（wry 0.58 的 `WryWebViewUIDelegate`）只实现了文件选择、媒体权限、新建窗口
+   三个回调，没有 `runJavaScriptConfirmPanelWithMessage:...`。未实现的回调等于「取消」，
+   所以 `window.confirm()` 恒返回 `false` —— 按钮点下去既不弹窗也不执行，看起来像坏了。
+   设置页的二次确认因此是页面内的一个条（`.dxg-confirm` +「取消 / 确认」）。
+
 ## 安全边界（诚实说明）
 
 - 门只保护「能不能进这个 web 界面」。进了之后，DSH 自身的能力（文件、终端、CUA）仍然全开——这是 DS H 的设计，不是门的缺陷。

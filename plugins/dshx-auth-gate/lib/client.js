@@ -51,6 +51,7 @@ window.__ModuleLoader__.load({
 			".dxg-tag{font-size:11px;line-height:16px;padding:0 5px;border-radius:5px;background:var(--dsw-alias-fill-tertiary,#00000012);color:var(--dsw-alias-label-secondary,#8b8f97)}",
 			".dxg-actions{display:flex;align-items:center;gap:8px;padding:12px 0}",
 			".dxg-spacer{flex:1}",
+			".dxg-confirm{display:flex;align-items:center;gap:10px;margin:12px 0;padding:10px 12px;font-size:12px;line-height:18px;border-radius:8px;background:#d69a281f;border:.5px solid #d69a2855;color:#a06a12}",
 		].join("\n");
 
 		/**
@@ -538,6 +539,12 @@ window.__ModuleLoader__.load({
 			const [error, setError] = useState("");
 			const [flash, setFlash] = useState("");
 			const [busy, setBusy] = useState(false);
+			// Destructive actions used to call window.confirm, which is a no-op in
+			// the desktop shell: wry's UIDelegate implements the file panel, media
+			// permission and new-window callbacks but not
+			// `runJavaScriptConfirmPanel`, and an unimplemented callback means
+			// "cancelled" — so the button looked dead. Ask in the page instead.
+			const [pending, setPending] = useState(null);
 			const [tab, setTab] = useState(() => {
 				try {
 					return localStorage.getItem(TAB_KEY) || "access";
@@ -573,6 +580,25 @@ window.__ModuleLoader__.load({
 			}, [tab]);
 
 			/**
+			 * Ask before a destructive action, in the page rather than a native
+			 * dialog the desktop shell cannot show.
+			 * @param message - what is about to happen.
+			 * @param action - what to run when confirmed.
+			 */
+			const ask = useCallback((message, action) => {
+				setPending({ message, action });
+			}, []);
+
+			/**
+			 * Run the pending action, then forget it.
+			 */
+			const confirmPending = useCallback(() => {
+				const next = pending;
+				setPending(null);
+				if (next) next.action();
+			}, [pending]);
+
+			/**
 			 * Run one mutation, then refresh and report.
 			 * @param work - async action returning a short success message.
 			 */
@@ -606,12 +632,11 @@ window.__ModuleLoader__.load({
 			}, [run]);
 
 			const removeUser = useCallback((name) => {
-				if (!window.confirm(`删除账号 ${name}？它的全部会话会立刻失效。`)) return;
-				run(async () => {
+				ask(`删除账号 ${name}？它的全部会话会立刻失效。`, () => run(async () => {
 					await call("user", { method: "POST", body: { name, remove: true } });
 					return `账号 ${name} 已删除`;
-				});
-			}, [run]);
+				}));
+			}, [run, ask]);
 
 			const revoke = useCallback((id) => {
 				run(async () => {
@@ -621,12 +646,11 @@ window.__ModuleLoader__.load({
 			}, [run]);
 
 			const revokeAll = useCallback(() => {
-				if (!window.confirm("让所有已登录的浏览器失效？包括当前这台。")) return;
-				run(async () => {
+				ask("让所有已登录的浏览器失效？包括当前这台。", () => run(async () => {
 					await call("session", { method: "POST", body: { all: true } });
 					return "全部会话已撤销";
-				});
-			}, [run]);
+				}));
+			}, [run, ask]);
 
 			if (!state) {
 				return react.createElement(
@@ -680,6 +704,24 @@ window.__ModuleLoader__.load({
 					: null,
 				error ? react.createElement("div", { className: "dxg-error" }, error) : null,
 				flash ? react.createElement("div", { className: "dxg-ok" }, flash) : null,
+				pending
+					? react.createElement("div", { className: "dxg-confirm" },
+						react.createElement("span", { style: { flex: 1 } }, pending.message),
+						react.createElement("button", {
+							type: "button",
+							className: "dxg-btn",
+							disabled: busy,
+							onClick: () => setPending(null),
+						}, "取消"),
+						react.createElement("button", {
+							type: "button",
+							className: "dxg-btn",
+							"data-variant": "danger",
+							disabled: busy,
+							onClick: confirmPending,
+						}, "确认"),
+					)
+					: null,
 
 				react.createElement("div", { style: { display: "flex", gap: 6, marginBottom: -12 } },
 					TABS.map((item) => react.createElement("button", {
